@@ -16,6 +16,9 @@ version = "0.5.39"
 [features]
 default = []
 nixos = []
+se3588-powerkey = ["ax-driver/rk806-powerkey", "dep:log", "dep:ax-block"]
+se3588-wifi = ["intel-ax210-probe", "ax-runtime/deferred-net", "smoltcp/proto-ipv4-fragmentation"]
+intel-ax210-probe = ["dep:ax-net", "ax-driver/intel-ax210-probe", "dep:intel-ax210", "dep:log", "dep:smoltcp"]
 # The profiling command selects this package-level preset; axbuild must not assemble the
 # individual driver feature list at runtime.
 qperf = ["ax-driver/nvme", "ax-driver/virtio-net", "ax-driver/virtio-socket"]
@@ -45,6 +48,8 @@ path = "xtask/main.rs"
 test = false
 
 [dependencies]
+ax-net = { workspace = true, optional = true }
+smoltcp = { workspace = true, optional = true, features = ["alloc","medium-ethernet","socket-dhcpv4"] }
 # Starry is a freestanding PIE. Keep host `std` compatibility and kernel TLS
 # out of the final feature tree.
 ax-std = { workspace = true, default-features = false, features = [
@@ -55,6 +60,9 @@ ax-std = { workspace = true, default-features = false, features = [
   "paging",
 ] }
 ax-driver.workspace = true
+ax-block = { workspace = true, optional = true, features = ["cache"] }
+intel-ax210 = { workspace = true, optional = true }
+log = { workspace = true, optional = true }
 ax-fs-ng = { workspace = true, features = ["vfs"] }
 ax-hal = { workspace = true, features = ["smp"] }
 ax-runtime = { workspace = true, features = ["ext-ld", "paging", "smp", "starry-init"] }

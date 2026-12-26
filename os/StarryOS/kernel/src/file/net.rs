@@ -908,7 +908,7 @@ impl FileLike for Socket {
             return result;
         }
         if super::wext::is_wext_ioctl(cmd) {
-            return super::wext::handle(current, cmd, arg);
+            return super::wext::handle(&self.network, current, cmd, arg);
         }
         Err(StarryError::NotATty)
     }

@@ -447,7 +447,7 @@ impl rd_net::WifiControl for StartupWifi {
     }
 }
 
-fn startup_executor(absent: bool, trace: Trace) -> QueueGroupExecutor {
+pub(super) fn startup_executor(absent: bool, trace: Trace) -> QueueGroupExecutor {
     let dma = DeviceDma::new(
         DmaDeviceInfo::new(
             DmaDomainId::Direct,

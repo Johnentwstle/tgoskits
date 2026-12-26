@@ -96,7 +96,8 @@ pub use error::{NetError, NetResult};
 use rand_chacha::ChaCha20Rng;
 use rand_core::{RngCore, SeedableRng};
 pub use rd_net::{
-    NetPollGroupId, NetRxMode, WifiLinkPolicy, WifiOperation, WifiTransaction, Wpa2Pmk,
+    NetPollGroupId, NetRxMode, WifiLinkPolicy, WifiOperation, WifiStationInfo, WifiTransaction,
+    Wpa2Pmk,
 };
 use smoltcp::{
     socket::dns::{self, GetQueryResultError, StartQueryError},
@@ -172,6 +173,7 @@ struct WifiInterfaceControl {
     device_index: usize,
     mac: EthernetAddress,
     handle: queue_runtime::WifiRuntimeHandle,
+    transaction: Mutex<()>,
 }
 
 struct WifiEntropy {
@@ -192,10 +194,19 @@ impl WifiEntropy {
     }
 }
 
+/// Initialize the station random stream from a trusted hardware seed and
+/// reserve the first connection nonce. An existing stream is never reset.
+pub fn seed_wifi_entropy(seed: [u8; 32]) -> [u8; 32] {
+    WIFI_ENTROPY
+        .call_once(|| Mutex::new(WifiEntropy::from_seed(seed)))
+        .lock()
+        .next_connection_entropy()
+}
+
 fn next_wifi_connection_entropy() -> NetResult<[u8; 32]> {
     if WIFI_ENTROPY.get().is_none() {
         let seed = ax_hal::boot::boot_entropy().ok_or(NetError::EntropyUnavailable)?;
-        WIFI_ENTROPY.call_once(|| Mutex::new(WifiEntropy::from_seed(seed)));
+        return Ok(seed_wifi_entropy(seed));
     }
     Ok(WIFI_ENTROPY
         .get()
@@ -322,6 +333,24 @@ pub fn reconfigure_wifi(ifname: &str, mut transaction: WifiTransaction) -> NetRe
         })
         .ok_or(NetError::NoSuchDevice)?;
 
+    // Keep firmware completion and the matching DHCP role change ordered
+    // even if separate sockets commit configurations concurrently.
+    let guard = interface.transaction.lock();
+    let result = apply_wifi_transaction(interface, &mut transaction);
+    drop(guard);
+    // A link event could have arrived while the protocol worker could not
+    // acquire this interface. Recheck after releasing the transaction lock.
+    if interface.handle.has_link_update() {
+        request_poll();
+    }
+    result
+}
+
+fn apply_wifi_transaction(
+    interface: &WifiInterfaceControl,
+    transaction: &mut WifiTransaction,
+) -> NetResult {
+    let ifname = &interface.ifname;
     if transaction.needs_connect_entropy() {
         transaction.provide_connect_entropy(next_wifi_connection_entropy()?);
         log::info!("[wifi] {ifname}: secure connection entropy prepared");
@@ -330,6 +359,13 @@ pub fn reconfigure_wifi(ifname: &str, mut transaction: WifiTransaction) -> NetRe
     log::info!("[wifi] {ifname}: submitting control transaction");
     if let Err(error) = interface.handle.submit(transaction.clone()) {
         log::error!("[wifi] {ifname}: control transaction failed: {error:?}");
+        if matches!(
+            error,
+            rd_net::NetError::LinkDown | rd_net::NetError::DmaShutdownUnconfirmed
+        ) {
+            get_service().reconfigure_as_disconnected(interface.device_index);
+            request_poll();
+        }
         return Err(map_driver_net_error(error));
     }
     log::info!("[wifi] {ifname}: control transaction complete");
@@ -450,7 +486,11 @@ pub fn init_network(
         let id = InterfaceId::new((order as u32) + 2);
         published_interfaces.push(id);
         let metric = cfg.map_or(100, |cfg| cfg.metric);
-        let wifi_policy = queue_runtime.initial_wifi_policy(order);
+        let (wifi_policy, offline) = match queue_runtime.initial_wifi_policy(order) {
+            Some(queue_runtime::InitialWifiPolicy::AccessPoint(policy)) => (Some(policy), false),
+            Some(queue_runtime::InitialWifiPolicy::Disconnected) => (None, true),
+            None => (None, false),
+        };
         let static_ip = cfg.and_then(|cfg| cfg.static_ip.as_ref());
         let ipv4 = static_ip
             .map(|cfg| Ipv4Cidr::new(Ipv4Address::from(cfg.ip.octets()), cfg.prefix_len))
@@ -463,7 +503,7 @@ pub fn init_network(
         let gateway = static_ip.and_then(|cfg| {
             (!cfg.gateway.is_unspecified()).then(|| Ipv4Address::from(cfg.gateway.octets()))
         });
-        let dhcp_enabled = cfg.map_or(wifi_policy.is_none(), |cfg| cfg.dhcp);
+        let dhcp_enabled = !offline && cfg.map_or(wifi_policy.is_none(), |cfg| cfg.dhcp);
         let eth_dev = router.add_device(
             id,
             Box::new(EthernetDevice::new(id, name.clone(), dev, ipv4)),
@@ -476,9 +516,11 @@ pub fn init_network(
             );
             wifi_interfaces.push(WifiInterfaceControl {
                 ifname: name.clone(),
-                device_index: order,
+                // The router also owns loopback, which has no hardware queue.
+                device_index: eth_dev,
                 mac,
                 handle,
+                transaction: Mutex::new(()),
             });
         }
 
@@ -870,6 +912,19 @@ pub fn set_interface_rx_mode(id: InterfaceId, mode: NetRxMode) -> NetResult {
         .map_err(map_driver_net_error)
 }
 
+/// Returns the current station association, or `None` while disconnected.
+/// Devices without station reporting return `OperationNotSupported`.
+pub fn wifi_station(id: InterfaceId) -> NetResult<Option<WifiStationInfo>> {
+    let runtime = QUEUE_RUNTIME.get().ok_or(NetError::NoSuchDevice)?;
+    runtime
+        .lock()
+        .as_mut()
+        .ok_or(NetError::NoSuchDevice)?
+        .interface_control(id)
+        .and_then(|control| control.wifi_station())
+        .map_err(map_driver_net_error)
+}
+
 /// Returns the IPv4 configuration for an interface by name.
 pub fn ipv4_config(name: &str) -> Option<Ipv4InterfaceConfig> {
     get_control().ipv4_config(name)
@@ -1029,6 +1084,25 @@ fn start_protocol_executor(owner_cpu: usize) {
     );
 }
 
+fn apply_wifi_link_updates() {
+    let Some(interfaces) = WIFI_INTERFACES.get() else {
+        return;
+    };
+    for interface in interfaces {
+        if !interface.handle.has_link_update() {
+            continue;
+        }
+        let Some(_guard) = interface.transaction.try_lock() else {
+            continue;
+        };
+        match interface.handle.take_link_update() {
+            Some(true) => get_service().reconfigure_as_sta(interface.device_index, interface.mac),
+            Some(false) => get_service().reconfigure_as_disconnected(interface.device_index),
+            None => {}
+        }
+    }
+}
+
 fn protocol_executor_main() {
     let mut budget = ProtocolPollBudget::new(ax_hal::time::monotonic_time_nanos());
     loop {
@@ -1039,6 +1113,7 @@ fn protocol_executor_main() {
         }
         drain_deferred_poll_wakes();
         let completed = PROTOCOL_POLL.requested_generation();
+        apply_wifi_link_updates();
         poll_protocol_until_idle(&mut budget);
         PROTOCOL_POLL.complete(completed);
         drain_deferred_poll_wakes();

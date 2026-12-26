@@ -1,7 +1,11 @@
 mod binding;
+#[cfg(any(feature = "aic8800-wifi", feature = "intel-ax210-probe"))]
+mod startup_config;
 
 #[cfg(feature = "aic8800-wifi")]
 pub mod aic8800;
+#[cfg(feature = "intel-ax210-probe")]
+pub mod ax210;
 #[cfg(feature = "fxmac")]
 /// Cadence FXMAC FDT network controller support.
 pub mod fxmac;

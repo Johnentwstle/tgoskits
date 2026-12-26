@@ -8,6 +8,11 @@ use alloc::{borrow::ToOwned, string::String, vec, vec::Vec};
 
 use ax_std as _;
 
+#[cfg(feature = "intel-ax210-probe")]
+mod ax210;
+#[cfg(feature = "se3588-powerkey")]
+mod power_key;
+
 const DEFAULT_INITS: &[&str] = &["/sbin/init", "/etc/init", "/bin/init", "/bin/sh"];
 
 #[derive(Default)]
@@ -95,6 +100,12 @@ fn known_kernel_option(token: &str) -> bool {
 
 #[unsafe(no_mangle)]
 extern "C" fn main() {
+    #[cfg(feature = "intel-ax210-probe")]
+    let _device = ax210::check_files();
+    #[cfg(feature = "se3588-powerkey")]
+    power_key::start();
+    #[cfg(feature = "se3588-wifi")]
+    ax_runtime::init_deferred_network(_device);
     let options = init_options(ax_hal::boot::bootargs().unwrap_or(""));
     let mut paths = Vec::new();
     if ax_fs_ng::root::root_kind() == Some(ax_fs_ng::root::RootKind::Memory) {

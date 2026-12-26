@@ -1025,6 +1025,11 @@ pub(super) fn queue_executor_main(
                 GroupPollOutcome::Failed(_) => {}
             }
         }
+        for slot in &mut wifi {
+            if !groups[slot.group_index].shared.is_disabled() {
+                slot.observe_link_loss();
+            }
+        }
         if runnable && cpu_work >= CPU_ROUND_BUDGET {
             crate::yield_network_thread();
             continue;

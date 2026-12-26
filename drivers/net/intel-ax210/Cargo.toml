@@ -1,0 +1,17 @@
+[package]
+name = "intel-ax210"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Intel AX210 PCIe wireless hardware identification"
+
+[dependencies]
+aes = { version = "0.9", default-features = false, features = ["zeroize"] }
+ccm = { version = "0.6", default-features = false, features = ["alloc"] }
+dma-api.workspace = true
+mmio-api.workspace = true
+thiserror.workspace = true
+wifi-wpa2.workspace = true
+zeroize.workspace = true

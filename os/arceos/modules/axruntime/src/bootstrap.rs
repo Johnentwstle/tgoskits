@@ -267,10 +267,10 @@ pub fn rust_main(cpu_id: usize, arg: usize) -> ! {
     #[cfg(feature = "input")]
     crate::devices::init_input();
 
-    #[cfg(feature = "net")]
-    crate::devices::init_net();
+    #[cfg(all(feature = "net", not(feature = "deferred-net")))]
+    crate::devices::init_net(None);
 
-    #[cfg(feature = "vsock")]
+    #[cfg(all(feature = "vsock", not(feature = "deferred-net")))]
     crate::devices::init_vsock();
 
     #[cfg(feature = "smp")]

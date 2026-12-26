@@ -60,6 +60,7 @@ fs = [
 starry-init = ["fs"]
 # Let Axvisor install its archive resources before committing a disk root.
 deferred-rootfs = ["fs"]
+deferred-net = ["net"]
 ext4fs = ["fs", "dep:axfs-backends", "axfs-backends/ext4", "axfs-backends/vfs"]
 fatfs = ["fs", "dep:axfs-backends", "axfs-backends/fat"]
 input = ["paging", "dep:ax-input", "ax-driver/input"]

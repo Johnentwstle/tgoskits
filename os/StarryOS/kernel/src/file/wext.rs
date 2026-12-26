@@ -4,8 +4,9 @@
 //! (or the on-device HTTP control server) needs to switch a Wi-Fi interface
 //! between Station and SoftAP at runtime:
 //!
+//! - `SIOCGIWAP`, `SIOCGIWRATE`, `SIOCGIWSTATS` — read the live station.
 //! - `SIOCSIWMODE`    — stage the target mode (Managed/STA vs Master/AP).
-//! - `SIOCSIWESSID`   — stage the SSID.
+//! - `SIOCSIWESSID`   — stage the SSID or disable station mode with flags=0.
 //! - `SIOCSIWENCODEEXT` — stage a Linux `IW_ENCODE_ALG_PMK` key (STA).
 //! - `SIOCSIWFREQ`    — stage the channel (AP only).
 //! - `SIOCSIWCOMMIT`  — atomically apply the staged config via
@@ -30,6 +31,9 @@ use crate::{
 // These are the fixed values from <linux/wireless.h>.
 // ---------------------------------------------------------------------------
 
+const SIOCGIWSTATS: u32 = 0x8B0F;
+const SIOCGIWAP: u32 = 0x8B15;
+const SIOCGIWRATE: u32 = 0x8B21;
 pub const SIOCSIWCOMMIT: u32 = 0x8B00;
 pub const SIOCSIWFREQ: u32 = 0x8B04;
 pub const SIOCSIWMODE: u32 = 0x8B06;
@@ -75,6 +79,7 @@ struct Pending {
     ifname: String,
     mode: Option<StagedMode>,
     ssid: Option<Vec<u8>>,
+    disconnect: bool,
     pmk: Option<ax_net::Wpa2Pmk>,
     channel: Option<u8>,
 }
@@ -85,6 +90,7 @@ impl Pending {
             ifname,
             mode: None,
             ssid: None,
+            disconnect: false,
             pmk: None,
             channel: None,
         }
@@ -217,17 +223,21 @@ fn scale_iw_frequency_hz(mantissa: i32, exponent: i16) -> StarryResult<i64> {
 pub fn is_wext_ioctl(cmd: u32) -> bool {
     matches!(
         cmd,
-        SIOCSIWCOMMIT | SIOCSIWFREQ | SIOCSIWMODE | SIOCSIWESSID | SIOCSIWENCODEEXT
+        SIOCGIWSTATS | SIOCGIWAP | SIOCGIWRATE | SIOCSIWCOMMIT | SIOCSIWFREQ | SIOCSIWMODE | SIOCSIWESSID | SIOCSIWENCODEEXT
     )
 }
 
 /// Handles a wireless-extensions `ioctl`. Setters stage config; `SIOCSIWCOMMIT`
 /// applies it. Returns `Ok(0)` on success.
-pub fn handle(
+pub(crate) fn handle(
+    network: &crate::namespace::NetNamespaceView,
     current: &crate::task::UserTaskRef,
     cmd: u32,
     arg: usize,
 ) -> crate::StarryResult<usize> {
+    if matches!(cmd, SIOCGIWSTATS | SIOCGIWAP | SIOCGIWRATE) {
+        return query_station(network, current, cmd, arg);
+    }
     let ifname = read_ifname(current, arg)?;
 
     match cmd {
@@ -250,6 +260,7 @@ pub fn handle(
                 ssid.pop();
             }
             with_pending(&ifname, |pending| {
+                pending.disconnect = flags == 0;
                 pending.ssid = (flags != 0).then_some(ssid);
                 if flags == 0 {
                     pending.pmk = None;
@@ -282,6 +293,12 @@ fn commit(ifname: &str) -> StarryResult<usize> {
     let mode = pending.mode.ok_or(StarryError::InvalidInput)?;
 
     match mode {
+        StagedMode::Station if pending.disconnect => {
+            if pending.pmk.is_some() {
+                return Err(StarryError::InvalidInput);
+            }
+            ax_net::reconfigure_wifi(ifname, ax_net::WifiTransaction::disconnect())?;
+        }
         StagedMode::Station => {
             let ssid = pending.ssid.ok_or(StarryError::InvalidInput)?;
             let ssid = String::from_utf8(ssid).map_err(|_| StarryError::InvalidInput)?;
@@ -336,25 +353,70 @@ fn parse_pmk_encode_ext(encoded: &[u8]) -> StarryResult<ax_net::Wpa2Pmk> {
     Ok(ax_net::Wpa2Pmk::new(key))
 }
 
-/// Silences unused-write-helper warnings if a setter that echoes data back is
-/// added later. Currently all WE setters here only stage, so no write-back.
-#[allow(dead_code)]
-fn _write_iwreq_data(
+// Linux first copies the complete iwreq, then resolves the device in the
+// socket namespace. Neither the queue lock nor staged settings cross a user copy.
+fn query_station(
+    network: &crate::namespace::NetNamespaceView,
     current: &crate::task::UserTaskRef,
+    cmd: u32,
     arg: usize,
-    data: &[u8],
-) -> crate::StarryResult<()> {
-    Ok(vm_write_slice(
-        current,
-        (arg + IWREQ_DATA_OFFSET) as *mut u8,
-        data,
-    )?)
+) -> StarryResult<usize> {
+    let mut request = read_user_array::<32>(current, arg as *const u8)?;
+    let (name, data) = request.split_at_mut(IWREQ_DATA_OFFSET);
+    name[IWREQ_NAME_LEN - 1] = 0;
+    let name = name.split(|b| *b == 0).next().unwrap_or_default();
+    let name = core::str::from_utf8(name).map_err(|_| StarryError::NoSuchDevice)?;
+    let id = network.interface_by_name(name).ok_or(StarryError::NoSuchDevice)?.id;
+    match cmd {
+        SIOCGIWAP => {
+            let link = ax_net::wifi_station(id)?;
+            data[..2].copy_from_slice(&1u16.to_ne_bytes()); // ARPHRD_ETHER
+            data[2..8].copy_from_slice(&link.map_or([0; 6], |link| link.bssid));
+        }
+        SIOCGIWRATE => {
+            let link = ax_net::wifi_station(id)?.ok_or(StarryError::OperationNotSupported)?;
+            let rate = i32::try_from(link.tx_bps).map_err(|_| StarryError::OperationNotSupported)?;
+            data[..4].copy_from_slice(&rate.to_ne_bytes());
+        }
+        SIOCGIWSTATS => {
+            const OFFSET: usize = size_of::<usize>();
+            let ptr = usize::from_ne_bytes(data[..OFFSET].try_into().unwrap());
+            if ptr == 0 {
+                return Err(StarryError::BadAddress);
+            }
+            let link = ax_net::wifi_station(id)?.ok_or(StarryError::OperationNotSupported)?;
+            let length = u16::from_ne_bytes([data[OFFSET], data[OFFSET+1]]);
+            let stats = station_statistics(link.signal_dbm);
+            if usize::from(length) < stats.len() {
+                return Err(StarryError::ArgumentListTooLong);
+            }
+            vm_write_slice(current, ptr as *mut u8, &stats)?;
+            data[OFFSET..OFFSET+2].copy_from_slice(&(stats.len() as u16).to_ne_bytes());
+        }
+        _ => return Err(StarryError::OperationNotSupported),
+    }
+    vm_write_slice(current, arg as *mut u8, &request)?;
+    Ok(0)
+}
+
+// Linux iw_statistics starts with u16 status and four iw_quality bytes.
+// Rebuild each sample like cfg80211, without claiming a noise measurement.
+fn station_statistics(signal: Option<i8>) -> [u8; 32] {
+    let mut stats = [0; 32];
+    if let Some(dbm) = signal {
+        stats[2] = (dbm.clamp(-110, -40) + 110) as u8;
+        stats[3] = dbm as u8;
+        stats[5] = 0x4b; // QUAL_UPDATED | LEVEL_UPDATED | DBM | NOISE_INVALID
+    } else {
+        stats[5] = 0x70; // ALL_INVALID
+    }
+    stats
 }
 
 #[cfg(all(test, not(axtest)))]
 fn is_wext_ioctl_validation_rules_hold_for_test() -> bool {
-    // is_wext_ioctl: returns true only for the 5 handled WE ioctl commands.
     let valid_cmds = [
+        SIOCGIWAP, SIOCGIWRATE, SIOCGIWSTATS,
         SIOCSIWCOMMIT,
         SIOCSIWFREQ,
         SIOCSIWMODE,
