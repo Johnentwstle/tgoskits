@@ -367,6 +367,8 @@ dependencies = [
  "ax-mm",
  "ax-runtime",
  "ax-std",
+ "axdevice_base",
+ "riscv_vaplic",
  "someboot",
  "trait-ffi",
 ]
@@ -1946,6 +1948,7 @@ dependencies = [
  "rdrive",
  "riscv",
  "riscv-decode",
+ "riscv_vaplic",
  "riscv_vplic",
  "rsext4",
  "rustsbi",
@@ -7540,6 +7543,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "07aac72f95e774476db82916d79f2d303191310393830573c1ab5c821b21660a"
 
 [[package]]
+name = "riscv_vaplic"
+version = "0.1.0"
+dependencies = [
+ "ax-sync",
+ "axdevice_base",
+ "riscv-aia-driver",
+]
+
+[[package]]
 name = "riscv_vplic"
 version = "0.5.2"
 dependencies = [
@@ -10283,6 +10295,7 @@ dependencies = [
  "axvm-types",
  "axvmconfig",
  "irq-framework",
+ "riscv_vaplic",
  "serde",
  "toml",
 ]

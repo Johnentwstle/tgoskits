@@ -27,10 +27,13 @@ expect-h = []
 expect-svm = []
 stage2-tlb = ["guest-entry", "ax-std/smp", "ax-std/ipi"]
 sstc = ["guest-entry", "ax-cpu/riscv-sstc"]
+guest-imsic = ["guest-entry", "dep:riscv_vaplic", "dep:ax-mm", "dep:axdevice_base"]
 expect-no-sstc = ["sstc"]
 boot-trap = ["paging"]
 
 [dependencies]
+riscv_vaplic = { workspace = true, optional = true }
+axdevice_base = { workspace = true, optional = true }
 ax-alloc.workspace = true
 ax-cpu.workspace = true
 ax-hal.workspace = true

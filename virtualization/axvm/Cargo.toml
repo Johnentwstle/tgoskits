@@ -123,6 +123,7 @@ rustsbi = { version = "0.4.0", features = ["forward"] }
 sbi-rt = { workspace = true, features = ["integer-impls"] }
 sbi-spec = { version = "0.0.9", features = ["legacy"] }
 riscv_vplic = { workspace = true }
+riscv_vaplic.workspace = true
 [target.'cfg(target_arch = "loongarch64")'.dependencies]
 ax-plat = { workspace = true }
 ax-cpu = { workspace = true, features = ["virtualization"] }

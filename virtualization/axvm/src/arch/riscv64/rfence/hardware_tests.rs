@@ -143,7 +143,15 @@ core::arch::global_asm!(include_str!("legacy_fault.S"));
 struct Images;
 
 impl BootImageProvider for Images {
-    fn read_file(&self, _path: &str) -> AxVmResult<Vec<u8>> {
+    fn read_file(&self, path: &str) -> AxVmResult<Vec<u8>> {
+        // The AIA host cannot supply a PLIC for this legacy guest.
+        if path == "legacy-fault.dtb" {
+            return Ok(include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/vcpu-runtime/riscv64/legacy-fault.dtb"
+            ))
+            .to_vec());
+        }
         unsafe extern "C" {
             static axvm_legacy_fault_start: u8;
             static axvm_legacy_fault_end: u8;
@@ -172,6 +180,7 @@ phys_cpu_ids = [8]
 phys_cpu_sets = [1]
 [kernel]
 kernel_path = 'fault.bin'
+dtb_path = 'legacy-fault.dtb'
 entry_point = 0x40000000
 kernel_load_addr = 0x40000000
 dtb_load_addr = 0x40e00000

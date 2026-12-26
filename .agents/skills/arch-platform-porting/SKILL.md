@@ -37,6 +37,8 @@ AArch64 客户机请求固件服务时，PSCI 生命周期由虚拟机处理。�
 
 `/reserved-memory` 只描述客户机内存，不能据 DTB 自动追加宿主身份映射。预检只检查格式，最终输出时以实际分配的 GPA 区间并集为准。静态节点的任意一段未被完整覆盖就移除整个节点，仍有启用设备引用时拒绝启动。动态保留区由客户机自行分配。格式错误和地址溢出继续报错。引用导入、依赖发现和禁用检查共用 `references::reference_offsets()`；specifier 参数不参与设备匹配，有 MMIO 的依赖需要显式选择。`devices.disabled` 同时约束提供与派生 DTB、物理资源和最终输出，启用消费者引用显式禁用 provider 或设备模型重建禁用路径时应失败。固件已有的 inactive graph endpoint 可保留身份，但不分配其 MMIO/IRQ。 机器中断 provider 由 `interrupt::is_machine_interrupt_provider()` 按受支持的完整 compatible 判断，不能按节点名前缀或子串扩大机器豁免。依赖闭包按绑定保留 regulator 状态和 OPP 条目，并解析 `required-opps`；不能盲目保留所有后代，描述性子节点涉及 MMIO/IRQ 时仍需显式授权。
 
+RISC-V 虚拟 AIA 使用显式客户机 DTB 根属性 `axvisor,virtual-aia`。按[设备树身份设计](../../../docs/design/axvisor-fdt-identity.md#risc-v-虚拟-aia)核对单 vCPU 绑核、目标核的 IMSIC 和客户机 phandle。运行 `cargo xtask axvisor test qemu --arch riscv64 --test-case qemu/riscv64/aia`，核对 VM1 的虚拟 PLIC、VM2 的 APLIC MSI 转发和 IMSIC 探测，并分别检查两台客户机的 VirtIO 读盘中断增量。仅有宿主 AIA 探测日志不能证明客户机使用了 AIA。 在 BananaPi-K3 上按[K3 板测说明](../../../test-suit/axvisor/board/bananapi-k3/README.md#23-虚拟-aia)检查 `riscv,num-guest-ids` 和客户机串口中断增量。确认客户机使用 63 个 ID，宿主的 `riscv,num-ids` 为 511。
+
 RISC-V 直通由 `GuestFdtPolicy` 要求宿主设备树确认物理资源。`resolve_passthrough()` 使用相同的设备选择结果核对中断源、寄存器和 PCI 窗口，拒绝部分重叠的总线翻译。APLIC 的触发方式来自宿主，客户机 PLIC 只声明来源号。先用 `cargo xtask axvisor test qemu --arch riscv64 --test-case qemu/riscv64/aplic-passthrough,qemu/riscv64/plic-passthrough` 核对磁盘读写、中断计数和关机后的资源保留，再按 [K3 板测说明](../../../test-suit/axvisor/board/bananapi-k3/README.md) 核对 GMAC、UFS 和跨 VM 占用冲突。客户机停止不能证明设备 DMA 已停稳，缺少回收证明时必须保留内存和设备租约。
 
 ## 对称多处理前的运行时控制台
