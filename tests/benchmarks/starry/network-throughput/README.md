@@ -1,6 +1,6 @@
 # Starry 网络吞吐基准
 
-`benchmark/network-throughput` 在 Orange Pi 5 Plus 或 AKA-00-SG2002 上测量到 ostool-server 的 HTTP 流式吞吐。它使用专用 TCP 3000 端口，不依赖 iperf 客户端或服务端；管理 API 继续使用 2999。每日性能任务通过 `.github/ci/checks/benchmarks.toml` 选择 OrangePi 配置。
+`benchmark/network-throughput` 在 Orange Pi 5 Plus 或 AKA-00-SG2002 上测量到 ostool-server 的 HTTP 流式吞吐。它使用专用 TCP 3000 端口，不依赖 iperf 客户端或服务端；管理 API 继续使用 2999。OrangePi 模板在 `scripts/jenkins/checks/benchmarks/starry/boards.toml` 中保持注释。
 
 ## 1. 传输模型
 

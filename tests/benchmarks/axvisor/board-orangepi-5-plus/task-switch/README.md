@@ -120,11 +120,11 @@ cargo xtask ktest board -p axvm --test task_switch -b orangepi-5-plus \
 cargo xtask cross-test --arch aarch64 -p task-switch --no-default-features
 ```
 
-该命令在 AArch64 musl 目标下只编译 `convert` 模块与其单元测试，不构建板卡客户机 `main`；`.github/ci/checks/workspace.toml` 的 `std tests` 检查在持续集成中以同一命令运行它。板卡运行入口要求内核套件最后出现 `AXTEST_SUITE_OK`，该标记只证明完整有效测量完成，不代表性能达标。性能目标是聚合 `avg_cycles < 800`；每轮 `max_cycles` 仍须单独报告，平均目标不承诺最大时延小于 800 周期。测量边界与设计约束见[任务切换测量契约](../../../../../docs/design/task-switch-measurement.md)。GPIO 信号必须保留；单引脚 GPIO 优化的仪器成本变化与通用 `memcpy` 成本变化分别归因，不得通过删信号或扣除 GPIO 成本改写正式值。
+该命令在 AArch64 musl 目标下只编译 `convert` 模块与其单元测试，不构建板卡客户机 `main`；`scripts/jenkins/checks/workspace/host.toml` 的 `bench-axvisor-task-switch` 检查在持续集成中以同一命令运行它。板卡运行入口要求内核套件最后出现 `AXTEST_SUITE_OK`，该标记只证明完整有效测量完成，不代表性能达标。性能目标是聚合 `avg_cycles < 800`；每轮 `max_cycles` 仍须单独报告，平均目标不承诺最大时延小于 800 周期。测量边界与设计约束见[任务切换测量契约](../../../../../docs/design/task-switch-measurement.md)。GPIO 信号必须保留；单引脚 GPIO 优化的仪器成本变化与通用 `memcpy` 成本变化分别归因，不得通过删信号或扣除 GPIO 成本改写正式值。
 
 ## 4. 目录布局与用例发现
 
-性能测例已由已合入的 PR2504 统一到 `benchmarks/` 下。AxVisor 板卡用例发现逻辑除 `tests/system/axvisor/<group>` 与 `apps/axvisor/<group>` 外，还在 `normal` 组下搜索 `tests/benchmarks/axvisor`；`tests/benchmarks/axvisor` 承载真实板卡性能用例，仍留在 `benchmarks/` 而不迁移到 `tests/system` 或 `apps`。本用例因此位于：
+性能测例已由已合入的 PR2504 统一到 `tests/benchmarks/` 下。AxVisor 板卡用例发现逻辑除 `tests/system/axvisor/<group>` 与 `apps/axvisor/<group>` 外，还在 `normal` 组下搜索 `tests/benchmarks/axvisor`；`tests/benchmarks/axvisor` 承载真实板卡性能用例，仍留在 `tests/benchmarks/` 而不迁移到 `tests/system` 或 `apps`。本用例因此位于：
 
 ```text
 tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch/
@@ -136,6 +136,6 @@ tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch/
 └── task-switch.toml                           # AxVisor 客户机描述
 ```
 
-`test board` 的默认 `.` 组搜索 `tests/system/axvisor` 与 `tests/benchmarks/axvisor`，因此 `cargo xtask axvisor test board --board orangepi-5-plus --test-case task-switch` 可按板卡名与用例名选中本用例。`discovery.rs::CaseSource` 将应用与测试分开，`apps/axvisor/` 下的应用通过 `cargo xtask axvisor app board -t <目录>` 运行，目录相对 `apps/axvisor/normal/`；CI 与本地基准则改用上面的 `cargo xtask ktest board` 入口，并在 `.github/ci/checks/benchmarks.toml` 中以 `ktest-board` 登记 `package`、`test`、`board` 与两个配置文件路径，规划器据此校验配置并把改动路由到同一作业。旧 `task-switch-overhead` 用例已由本 PR 删除并替换为本用例；nightly 与性能报告语义由 `benchmarks.toml` 清单统一提供，检查项本身不再写 `nightly_only`/`performance_report`。
+`test board` 的默认 `.` 组搜索 `tests/system/axvisor` 与 `tests/benchmarks/axvisor`，因此 `cargo xtask axvisor test board --board orangepi-5-plus --test-case task-switch` 可按板卡名与用例名选中本用例。`discovery.rs::CaseSource` 将应用与测试分开，`apps/axvisor/` 下的应用通过 `cargo xtask axvisor app board -t <目录>` 运行，目录相对 `apps/axvisor/normal/`；CI 与本地基准则改用上面的 `cargo xtask ktest board` 入口，对应的 `scripts/jenkins/checks/benchmarks/axvisor/boards.toml` 注释模板以 `ktest-board` 登记 `package`、`test`、`board` 与两个配置文件路径。旧 `task-switch-overhead` 用例已由本 PR 删除并替换为本用例；nightly 与性能报告语义由 `benchmarks.toml` 清单统一提供，检查项本身不再写 `nightly_only`/`performance_report`。
 
 与 QEMU `scheduler-latency-bench` 的分工见 1.1：两者测量同类切换开销，本用例提供实体 RK3588 板卡上的 PMU/CNTVCT 计数与 GPIO 引脚证据，QEMU 用例提供宿主时钟下的快速回归，二者互补而不互为替代。

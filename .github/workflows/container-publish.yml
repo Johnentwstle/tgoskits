@@ -1,6 +1,8 @@
 name: Container Images
 
 on:
+  push:
+    branches: [main, dev]
   workflow_dispatch:
     inputs:
       target:
@@ -22,7 +24,7 @@ on:
 
 permissions:
   contents: read
-  packages: write
+  packages: read
 
 concurrency:
   group: container-images-${{ github.ref }}
@@ -42,12 +44,15 @@ jobs:
           persist-credentials: false
       - id: plan
         env:
-          TARGET: ${{ inputs.target }}
+          TARGET: ${{ inputs.target || 'auto' }}
         run: python3 tools/ci/ci_images.py --target "$TARGET" >> "$GITHUB_OUTPUT"
 
   base:
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.images).missing, 'base')
+    permissions: &publish_permissions
+      contents: read
+      packages: write
     uses: ./.github/workflows/container-prepare.yml
     with:
       names: '["base"]'
@@ -56,8 +61,9 @@ jobs:
   derived:
     needs: [plan, base]
     if: >-
-      !cancelled() && needs.plan.result == 'success' && needs.base.result != 'failure' &&
-      fromJSON(needs.plan.outputs.images).derived[0] != null
+      !cancelled() && needs.plan.result == 'success' &&
+      needs.base.result != 'failure' && fromJSON(needs.plan.outputs.images).derived[0] != null
+    permissions: *publish_permissions
     uses: ./.github/workflows/container-prepare.yml
     with:
       names: ${{ toJSON(fromJSON(needs.plan.outputs.images).derived) }}

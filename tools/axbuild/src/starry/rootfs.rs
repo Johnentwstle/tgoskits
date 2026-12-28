@@ -618,7 +618,16 @@ mod tests {
                 fs::create_dir_all(root.join("platforms/axplat-dyn/bin/starry/rootfs")).unwrap();
                 let image = root.join(IMAGE);
                 seed_managed_rootfs_image(&image);
+                let encoder = flate2::write::GzEncoder::new(
+                    fs::File::create(root.join("fixture.tar.gz")).unwrap(),
+                    flate2::Compression::fast(),
+                );
+                let mut archive = tar::Builder::new(encoder);
+                archive.append_path_with_name(&image, IMAGE).unwrap();
+                archive.into_inner().unwrap().finish().unwrap();
                 let original = Sha256::digest(fs::read(&image).unwrap());
+                // Leave only the archive so the first pull creates a tracked working copy.
+                fs::remove_file(&image).unwrap();
                 // A custom URL without /alpine/ must not affect the next US run.
                 for mirror in [Some(CUSTOM), None] {
                     run_with_apk_env(root, mirror);
@@ -627,9 +636,7 @@ mod tests {
                 return;
             };
             let root = Path::new(&root);
-            // A matching local archive digest exercises Storage's cache-hit path.
-            let archive = b"cached archive";
-            fs::write(root.join("fixture.tar.gz"), archive).unwrap();
+            let archive = fs::read(root.join("fixture.tar.gz")).unwrap();
             let registry = test_support::register_text(
                 "registry.toml",
                 format!(
@@ -646,15 +653,19 @@ url = "https://example.invalid/fixture.tar.gz"
                 )
                 .into_bytes(),
             );
-            ImageConfig::write_config(
-                root,
-                &ImageConfig {
-                    registry: registry.url().to_string(),
-                    download_dir: root.to_owned(),
-                    extract_dir: root.to_owned(),
-                },
-            )
-            .unwrap();
+            let config = ImageConfig {
+                registry: registry.url().to_string(),
+                download_dir: root.to_owned(),
+                extract_dir: root.to_owned(),
+            };
+            ImageConfig::write_config(root, &config).unwrap();
+            // Seed the verified base without applying any per-run configuration.
+            Storage::new_from_config(&config)
+                .await
+                .unwrap()
+                .pull_rootfs_image(ImageSpecRef::parse(IMAGE))
+                .await
+                .unwrap();
             let prebuild = root.join("prebuild.sh");
             fs::write(
                 &prebuild,

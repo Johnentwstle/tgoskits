@@ -1,0 +1,302 @@
+name: Jenkins CI
+# A run with every job skipped must never become an incremental baseline.
+run-name: Jenkins CI · ${{ github.base_ref || github.ref_name }} · ${{ github.event_name }}
+
+on:
+  push:
+    branches: [main, dev, jenkins-test]
+  pull_request:
+    branches: [main, dev, jenkins-test]
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: Jenkins test selection
+        type: choice
+        options: [ci, cargo, qemu-standard, qemu, sg2002, visionfive2]
+        default: ci
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: jenkins-${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && github.ref || format('{0}-{1}-{2}', github.event_name, github.ref, inputs.scope || 'ci') }}
+  queue: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && 'max' || 'single' }}
+  cancel-in-progress: ${{ !(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
+
+jobs:
+  route:
+    name: Select CI
+    if: github.repository == 'rcore-os/tgoskits'
+    runs-on: ubuntu-latest
+    timeout-minutes: 285
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      pull-requests: read
+    outputs:
+      mirror: ${{ steps.push.outputs.mirror }}
+      checks: ${{ steps.external.outputs.checks }}
+      images: ${{ steps.images.outputs.images }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: trusted
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/jenkins
+      - id: push
+        if: github.event_name == 'push'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        working-directory: trusted
+        run: python3 scripts/jenkins/github/github_bridge.py --route-push
+      - name: Follow the matching PR result
+        if: steps.push.outputs.mirror
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          PR_RUN: ${{ steps.push.outputs.mirror }}
+        run: |
+          gh run watch "$PR_RUN" --exit-status --interval 30
+          test "$(gh run view "$PR_RUN" --json conclusion --jq .conclusion)" = success
+      - uses: actions/checkout@v6
+        if: &external >-
+          github.event_name == 'pull_request' &&
+          (github.event.pull_request.head.repo.full_name != github.repository ||
+           github.actor == 'dependabot[bot]')
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: source
+          persist-credentials: false
+          sparse-checkout: scripts/jenkins/checks
+      - id: external
+        if: *external
+        working-directory: source
+        run: |
+          set -eo pipefail
+          checks=$(python3 ../trusted/scripts/jenkins/planning/local_ci.py --hosted-matrix)
+          echo "checks=$checks" >> "$GITHUB_OUTPUT"
+
+      - name: Inspect the PR merge against its base
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v6
+        with:
+          path: image-inputs
+          fetch-depth: 2
+          persist-credentials: false
+          sparse-checkout: |
+            tools/containers
+            apps/starry/hdl-lang
+            drivers/net/aic8800
+            tools/ci
+      - id: images
+        if: github.event_name == 'pull_request'
+        working-directory: image-inputs
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          EXTERNAL_CHECKS: ${{ steps.external.outputs.checks }}
+        run: |
+          set -euo pipefail
+          unchanged() {
+            git diff --quiet --no-renames "$BASE" HEAD -- "$@" && return 0
+            test "$?" = 1 || exit 1
+            return 1
+          }
+          if ! unchanged tools/ci/ci_images.py .github/actions/{load,publish}-container \
+              .github/workflows/container-{prepare,publish}.yml; then
+            # The build logic itself is outside the immutable image tags.
+            target=all
+          elif ! unchanged tools/containers rust-toolchain.toml apps/starry/hdl-lang/setup-hdl-toolchain.sh \
+              drivers/net/aic8800/firmware.sha256; then
+            target=auto
+          elif [[ -n "$EXTERNAL_CHECKS" ]]; then
+            export MATRIX_IMAGES='["base","axvisor-lvz"]'
+            target=auto
+          else
+            echo 'images={"missing":[],"derived":[]}' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 -I tools/ci/ci_images.py --target "$target" >> "$GITHUB_OUTPUT"
+
+  verify_base:
+    needs: route
+    if: github.event_name == 'pull_request' && contains(fromJSON(needs.route.outputs.images).missing, 'base')
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/container-prepare.yml
+    with:
+      names: '["base"]'
+      publish: false
+
+  verify_derived:
+    needs: [route, verify_base]
+    if: >-
+      !cancelled() && github.event_name == 'pull_request' && needs.route.result == 'success' &&
+      needs.verify_base.result != 'failure' && fromJSON(needs.route.outputs.images).derived[0] != null
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/container-prepare.yml
+    with:
+      names: ${{ toJSON(fromJSON(needs.route.outputs.images).derived) }}
+      base_ref: ${{ fromJSON(needs.route.outputs.images).refs.base }}
+      publish: false
+
+  external:
+    name: External PR
+    needs: [route, verify_base, verify_derived]
+    if: >-
+      !cancelled() && needs.route.result == 'success' && needs.route.outputs.checks != '' &&
+      needs.verify_base.result != 'failure' && needs.verify_derived.result != 'failure'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/jenkins-external-pr.yml
+    with:
+      checks: ${{ needs.route.outputs.checks }}
+      images: ${{ needs.route.outputs.images }}
+
+  test:
+    needs: route
+    if: >-
+      needs.route.outputs.mirror == '' &&
+      github.repository == 'rcore-os/tgoskits' &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/jenkins-test' ||
+       (github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.actor != 'dependabot[bot]'))
+    name: Jenkins / Trigger
+    runs-on: [self-hosted, qcs]
+    timeout-minutes: 20
+    outputs:
+      build: ${{ steps.build.outputs.build }}
+      request: ${{ steps.build.outputs.request }}
+      checks: ${{ steps.build.outputs.checks }}
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          path: bridge
+          sparse-checkout: scripts/jenkins
+      - name: Submit Jenkins and verify the check on this commit
+        id: build
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          JENKINS_APP_SLUG: ${{ vars.JENKINS_APP_SLUG }}
+          TEST_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          TEST_FORCED: ${{ github.event.forced && 'true' || 'false' }}
+          TEST_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
+          TEST_SELECTION: ${{ inputs.scope || 'ci' }}
+          JENKINS_JOB_URL: ${{ secrets.JENKINS_JOB_URL }}
+          JENKINS_USER: ${{ secrets.JENKINS_USER }}
+          JENKINS_API_TOKEN: ${{ secrets.JENKINS_API_TOKEN }}
+        run: exec python3 bridge/scripts/jenkins/github/github_bridge.py --handoff
+
+  jenkins_monitor:
+    name: Jenkins / Results
+    needs: [test]
+    if: ${{ !cancelled() && needs.test.result == 'success' }}
+    outputs:
+      handoff: ${{ steps.verify.outputs.handoff }}
+    # Only a rerun that reuses an earlier Trigger may need intranet access.
+    runs-on: ${{ fromJSON(needs.test.result == 'success' && needs.test.outputs.request != format('gh-{0}-{1}', github.run_id, github.run_attempt) && '["self-hosted","qcs"]' || '["ubuntu-latest"]') }}
+    timeout-minutes: 265
+    permissions:
+      contents: read
+      checks: read
+    steps:
+      - uses: actions/checkout@v6
+        if: needs.test.result == 'success'
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          sparse-checkout: scripts/jenkins
+      - name: Follow Jenkins checks or hand off a retry
+        id: verify
+        if: needs.test.result == 'success'
+        env: &jenkins_check_env
+          GITHUB_TOKEN: ${{ github.token }}
+          JENKINS_APP_SLUG: ${{ vars.JENKINS_APP_SLUG }}
+          TEST_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          TEST_SELECTION: ${{ inputs.scope || 'ci' }}
+          REQUEST_ID: ${{ needs.test.outputs.request }}
+          SELECTED: ${{ needs.test.outputs.checks }}
+          ORIGINAL_BUILD: ${{ needs.test.outputs.build }}
+          JENKINS_JOB_URL: ${{ runner.environment == 'self-hosted' && secrets.JENKINS_JOB_URL || '' }}
+          JENKINS_USER: ${{ runner.environment == 'self-hosted' && secrets.JENKINS_USER || '' }}
+          JENKINS_API_TOKEN: ${{ runner.environment == 'self-hosted' && secrets.JENKINS_API_TOKEN || '' }}
+        run: python3 scripts/jenkins/github/github_gate.py --monitor
+
+  gate:
+    name: Jenkins gate (system CI)
+    if: ${{ !cancelled() && github.repository == 'rcore-os/tgoskits' }}
+    needs: [route, verify_base, verify_derived, external, test, jenkins_monitor]
+    # A repeated failure can reuse a successful handoff from an older attempt.
+    runs-on: ${{ fromJSON(startsWith(needs.jenkins_monitor.outputs.handoff, 'gh-') && needs.jenkins_monitor.outputs.handoff != format('gh-{0}-{1}', github.run_id, github.run_attempt) && '["self-hosted","qcs"]' || '["ubuntu-latest"]') }}
+    env:
+      RETRY_HANDOFF: ${{ needs.jenkins_monitor.outputs.handoff }}
+    timeout-minutes: 265
+    permissions:
+      contents: read
+      checks: read
+    steps:
+      - uses: actions/checkout@v6
+        if: needs.jenkins_monitor.result == 'success' && needs.jenkins_monitor.outputs.handoff != 'verified'
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          sparse-checkout: scripts/jenkins
+      - name: Follow Jenkins checks and publish the summary
+        if: needs.jenkins_monitor.result == 'success' && needs.jenkins_monitor.outputs.handoff != 'verified'
+        env: *jenkins_check_env
+        run: python3 scripts/jenkins/github/github_gate.py
+      - name: Verify CI routing and Jenkins handoff
+        env:
+          EXTERNAL_PR: >-
+            ${{ github.event_name == 'pull_request' &&
+                (github.event.pull_request.head.repo.full_name != github.repository ||
+                 github.actor == 'dependabot[bot]') }}
+          RESULTS: ${{ toJSON(needs) }}
+        shell: python3 {0}
+        run: |
+          import json, os, sys
+          jobs = json.loads(os.environ["RESULTS"])
+          route = jobs.pop("route")
+          if route["result"] != "success":
+              sys.exit(1)
+          images = (json.loads(route["outputs"]["images"]) if os.environ["GITHUB_EVENT_NAME"] == "pull_request"
+                    else {"missing": [], "derived": []})
+          for name, required in (("verify_base", "base" in images["missing"]),
+                                 ("verify_derived", bool(images["derived"]))):
+              expected = "success" if required else "skipped"
+              if jobs.pop(name)["result"] != expected:
+                  print(f"::error::Image verification {name} expected {expected}")
+                  sys.exit(1)
+          if route.get("outputs", {}).get("mirror"):
+              print("Verified the matching PR workflow")
+              sys.exit(0 if all(job["result"] == "skipped" for job in jobs.values()) else 1)
+          external = jobs.pop("external")
+          if os.environ["EXTERNAL_PR"] == "true":
+              outputs = external.get("outputs", {})
+              hosted = outputs.get("hosted")
+              portable = outputs.get("portable")
+              print(f"External PR · Preflight {hosted}, portable {portable}")
+              valid = external["result"] == hosted == portable == "success"
+              valid &= all(job["result"] == "skipped" for job in jobs.values())
+              sys.exit(0 if valid else 1)
+          if external["result"] != "skipped":
+              print("::error::Unexpected hosted checks for an internal build")
+              sys.exit(1)
+          if jobs["test"]["result"] != "success" or jobs["jenkins_monitor"]["result"] != "success":
+              print("::error::Jenkins handoff failed")
+              sys.exit(1)
+          print("Jenkins checks passed.")

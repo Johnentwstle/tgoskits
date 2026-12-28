@@ -1,0 +1,82 @@
+name: External PR checks
+
+on:
+  workflow_call:
+    inputs:
+      checks:
+        type: string
+        required: true
+      images:
+        type: string
+        required: true
+    outputs:
+      hosted:
+        value: ${{ jobs.hosted.result }}
+      portable:
+        value: ${{ jobs.portable.result }}
+
+jobs:
+  hosted:
+    name: Preflight / ${{ matrix.id }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: ${{ matrix.minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.checks).hosted }}
+    steps: &external_steps
+      - uses: actions/checkout@v6
+        with:
+          path: trusted
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/jenkins
+            .github/actions/load-container
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+      - id: image
+        if: matrix.image != 'host'
+        uses: ./trusted/.github/actions/load-container
+        with:
+          name: ${{ matrix.image == 'lvz' && 'axvisor-lvz' || 'base' }}
+          ref: ${{ fromJSON(inputs.images).refs[matrix.image == 'lvz' && 'axvisor-lvz' || 'base'] }}
+      - name: Run the selected Jenkins check
+        working-directory: source
+        env:
+          CHECK_ID: ${{ matrix.id }}
+          SINCE_REF: ${{ github.event.pull_request.base.sha }}
+          IMAGE_KIND: ${{ matrix.image }}
+          IMAGE_REF: ${{ steps.image.outputs.ref }}
+        run: |
+          set -euo pipefail
+          runner=../trusted/scripts/jenkins/planning/local_ci.py
+          if [[ "$IMAGE_KIND" == host ]]; then
+            exec python3 "$runner" --hosted-check "$CHECK_ID"
+          fi
+          exec docker run --rm -v "$PWD:/ci/source" -w /ci/source \
+            -v "$GITHUB_WORKSPACE/trusted:/ci/trusted:ro" \
+            -e CI=true -e SINCE_REF -e GIT_CONFIG_COUNT=1 \
+            -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/ci/source \
+            --entrypoint python3 "${IMAGE_REF:?missing CI image}" \
+            "$runner" --hosted-check "$CHECK_ID"
+
+  portable:
+    name: Tests / ${{ matrix.id }}
+    needs: hosted
+    if: "!cancelled() && needs.hosted.result == 'success'"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: ${{ matrix.minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.checks).portable }}
+    steps: *external_steps
