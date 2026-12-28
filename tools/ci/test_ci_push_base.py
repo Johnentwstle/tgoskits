@@ -171,6 +171,9 @@ class PushBaseTests(unittest.TestCase):
                 if name == "early":
                     previous_push = git("rev-parse", "HEAD")
             head = git("rev-parse", "HEAD")
+            git("switch", "dev")
+            git("commit", "--allow-empty", "-m", "advanced base")
+            advanced = git("rev-parse", "HEAD")
             request = {
                 "state": "open",
                 "head": {
@@ -183,6 +186,10 @@ class PushBaseTests(unittest.TestCase):
             fixture = root / "pulls.json"
             for depth, request_state, compare_ok, before in (
                 (3, "current", True, previous_push),
+                (2, "current", True, previous_push),
+                (3, "advanced", True, previous_push),
+                (3, "ambiguous", True, previous_push),
+                (3, "advanced", False, previous_push),
                 (3, "none", True, "0" * 40),
                 (2, "none", True, previous_push),
                 (3, "none", False, previous_push),
@@ -206,6 +213,18 @@ class PushBaseTests(unittest.TestCase):
                     helper.parent.mkdir(parents=True)
                     shutil.copyfile(Path(__file__).with_name("ci_push_base.py"), helper)
                     record = copy.deepcopy(request)
+                    if request_state == "ambiguous":
+                        # Two independent merges share both parent commits as best bases.
+                        git("fetch", "origin", "dev", cwd=checkout)
+                        left = git("commit-tree", "HEAD^{tree}", "-p", head, "-p", advanced, "-m", "left")
+                        right = git("commit-tree", "HEAD^{tree}", "-p", advanced, "-p", head, "-m", "right")
+                        git("fetch", "origin", left, right, cwd=checkout)
+                        git("checkout", "--detach", left, cwd=checkout)
+                        record["head"]["sha"], record["base"]["sha"] = left, right
+                        self.assertCountEqual(git("merge-base", "--all", "HEAD", right, cwd=checkout).splitlines(),
+                                              [head, advanced])
+                    if request_state == "advanced":
+                        record["base"]["sha"] = advanced
                     if request_state == "stale":
                         record["head"]["sha"] = previous_push
                     fixture.write_text(
@@ -218,16 +237,17 @@ class PushBaseTests(unittest.TestCase):
                         PATH=str(binaries) + os.pathsep + os.environ["PATH"],
                         EVENT_NAME="push",
                         GIT_REF="refs/heads/topic",
-                        HEAD_SHA=head,
+                        HEAD_SHA=record["head"]["sha"] if request_state == "ambiguous" else head,
                         DEFAULT_BRANCH="dev",
                         GITHUB_REPOSITORY="owner/project",
                         GITHUB_REPOSITORY_OWNER="owner",
                         PUSH_BEFORE_SHA=before,
                         PR_BASE_SHA="",
                         SINCE_SHA="",
+                        RUNNER_TEMP=str(root),
                         PR_FIXTURE=str(fixture),
                         COMPARE_OK="1" if compare_ok else "0",
-                        COMPARE_BASE=base,
+                        COMPARE_BASE=head if request_state == "ambiguous" else base,
                         GITHUB_OUTPUT=str(output),
                     )
                     result = subprocess.run(
@@ -241,9 +261,14 @@ class PushBaseTests(unittest.TestCase):
                     self.assertEqual((checkout / ".git/shallow").read_bytes(), shallow)
                     outputs = parse_github_outputs(output)
                     self.assertEqual(outputs["save_cache"], "false")
+                    expected_target = (record["base"]["sha"] if request_state == "current" or
+                                       (request_state == "advanced" and compare_ok) else "")
+                    self.assertEqual(outputs["pr_base_sha"], expected_target)
+                    if expected_target:
+                        self.assertEqual((root / "ci-pr-base").read_text().strip(), expected_target)
                     since = outputs["since_ref"]
-                    if request_state == "stale" or (
-                        request_state == "none" and (depth < 3 or not compare_ok)
+                    if request_state in ("stale", "ambiguous") or (request_state == "advanced" and not compare_ok) or (
+                        depth < 3 or (request_state == "none" and not compare_ok)
                     ):
                         self.assertEqual(since, "")
                         impact = ci_impact.analyze_pull_request(checkout, since)

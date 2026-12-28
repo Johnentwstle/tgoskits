@@ -1,4 +1,4 @@
-use std::{collections::HashSet, fs, path::Path};
+use std::{collections::HashSet, fs, path::Path, time::Instant};
 
 use anyhow::{Context, bail};
 use cargo_metadata::{Metadata, Package};
@@ -409,6 +409,7 @@ fn run_std_tests<R: CargoRunner>(
     let mut failed = Vec::new();
 
     for (index, package) in packages.iter().enumerate() {
+        let started = Instant::now();
         let passed = if let Some(profiles) = package_feature_profiles(package) {
             println!(
                 "[{}/{}] running {} std test profile(s) for {}",
@@ -430,6 +431,10 @@ fn run_std_tests<R: CargoRunner>(
             output.success && output.tests_run > 0
         };
 
+        println!(
+            "STD_TEST_TIMING package={package} elapsed_ms={}",
+            started.elapsed().as_millis()
+        );
         if passed {
             println!("ok: {}", package);
         } else {

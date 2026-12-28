@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 
+import json
 import os
 import re
+import runpy
 import subprocess
 import tempfile
 import textwrap
@@ -524,12 +526,40 @@ class DuplicateEventRoutingTests(unittest.TestCase):
 
         self.assertEqual(result.should_run, "false")
         self.assertIn("Duplicate pull request CI skipped", result.summary)
+        self.assertIn("mirror=101", result.output)
+        self.assertIn("mirror_attempt=2", result.output)
         self.assertTrue(
             any("actions/workflows/ci.yml/runs" in call for call in result.gh_calls)
         )
         self.assertTrue(
             any("actions/runs/101/jobs" in call for call in result.gh_calls)
         )
+
+    def test_only_the_current_attempt_and_exact_pr_base_can_be_reused(self):
+        for proof in ("", "ci-base-2-" + "b" * 40, "ci-base-1-" + "a" * 40):
+            with self.subTest(proof=proof):
+                result = run_route(event_name="pull_request", push_runs="101\t1\turl",
+                                   has_active_matrix="true", base_marker=proof)
+                self.assertEqual(result.should_run, "true")
+                self.assertNotIn("mirror=", result.output)
+
+    def test_failed_jobs_rerun_reuses_only_its_successful_plan(self):
+        plan = {"run_attempt": 1, "name": "Plan CI", "conclusion": "success"}
+        job = {"run_attempt": 2, "name": "Jenkins / Results", "status": "in_progress"}
+
+        def route(jobs, status="in_progress", base="a"):
+            return run_route(event_name="pull_request", push_runs="101\t1\turl",
+                             push_run_status=status, has_active_matrix="true",
+                             jobs=jobs, base_marker="ci-base-1-" + base * 40)
+
+        for status in ("in_progress", "completed"):
+            result = route([plan, job], status)
+            self.assertEqual(result.should_run, "false")
+            self.assertIn("mirror_attempt=2", result.output)
+        self.assertEqual(route([plan, job], base="b").should_run, "true")
+        self.assertEqual(route([plan]).should_run, "true")
+        self.assertEqual(route([plan, job, dict(plan, run_attempt=2)]).should_run, "true")
+        self.assertEqual(route([dict(plan, conclusion="failure"), job]).should_run, "true")
 
     def test_in_progress_push_suppresses_pull_request_before_matrix_exists(
         self,
@@ -544,6 +574,38 @@ class DuplicateEventRoutingTests(unittest.TestCase):
         self.assertFalse(
             any("actions/runs/101/jobs" in call for call in result.gh_calls)
         )
+
+    def test_delayed_push_plan_is_reused_only_with_a_verified_marker(self):
+        def route(marker):
+            return run_route(event_name="pull_request", push_runs="101\t1\turl",
+                             push_run_status="in_progress", base_marker=marker,
+                             marker_after_query=11)
+
+        self.assertEqual(route("ci-base-2-" + "a"*40).should_run, "false")
+        self.assertEqual(route("").should_run, "true")
+        queued = run_route(event_name="pull_request", push_runs="101\t1\turl",
+                           push_run_status="queued", marker_after_query=15)
+        self.assertEqual(queued.should_run, "false")
+        stalled = run_route(event_name="pull_request", push_runs="101\t1\turl",
+                            push_run_status="queued", base_marker="")
+        self.assertEqual(stalled.should_run, "true")
+        self.assertNotIn("mirror=", stalled.output)
+        waiting = run_route(event_name="pull_request", push_runs="101\t1\turl",
+                            push_run_status="in_progress", marker_after_query=15,
+                            jobs=[dict(name="Plan CI", run_attempt=2, status="queued")])
+        self.assertEqual(waiting.should_run, "false")
+        delayed = run_route(event_name="pull_request", push_runs="101\t1\turl",
+                            push_run_status="in_progress", marker_after_query=14, job_query_exit="1")
+        self.assertEqual(delayed.should_run, "false")
+        unavailable = run_route(event_name="pull_request", push_runs="101\t1\turl",
+                                push_run_status="in_progress", base_marker="", job_query_exit="1")
+        self.assertEqual(unavailable.should_run, "true")
+
+        for branch in ("dev", "main"):
+            result = run_route(event_name="pull_request", head_ref=branch, push_runs="101\t1\turl",
+                               push_run_status="in_progress", base_marker="")
+            self.assertEqual(result.should_run, "true")
+            self.assertFalse(result.gh_calls)
 
     def test_pending_waiting_and_requested_pushes_suppress_pull_request(self) -> None:
         for status in ("pending", "waiting", "requested"):
@@ -612,7 +674,7 @@ class DuplicateEventRoutingTests(unittest.TestCase):
         )
 
         self.assertEqual(result.should_run, "false")
-        self.assertTrue(any("actions/runs/101/jobs" in call for call in result.gh_calls))
+        self.assertFalse(any("actions/runs/101/jobs" in call for call in result.gh_calls))
         self.assertTrue(any("actions/runs/202/jobs" in call for call in result.gh_calls))
 
     def test_push_query_failure_runs_pull_request(self) -> None:
@@ -660,7 +722,7 @@ class DuplicateEventRoutingTests(unittest.TestCase):
         self.assertEqual(result.should_run, "true")
         self.assertIn("Failed to recheck branch push run", result.stdout)
 
-    def test_any_push_recheck_failure_overrides_another_reusable_run(self) -> None:
+    def test_newest_push_recheck_failure_prevents_reusing_older_run(self) -> None:
         result = run_route(
             event_name="pull_request",
             push_runs=(
@@ -682,6 +744,91 @@ class DuplicateEventRoutingTests(unittest.TestCase):
 
         self.assertEqual(result.should_run, "true")
         self.assertEqual(result.gh_calls, [])
+
+    def test_latest_failed_push_cannot_be_hidden_by_older_success(self):
+        result = run_route(event_name="pull_request",
+                           push_runs="101\t1\turl1\n202\t2\turl2",
+                           has_active_matrix="true", push_run_is_usable="false")
+        self.assertEqual(result.should_run, "true")
+        self.assertFalse(any("actions/runs/101" in call for call in result.gh_calls))
+
+
+class ExecutionGateTests(unittest.TestCase):
+    def test_preflight_only_uses_intranet_for_a_reused_trigger(self):
+        job = mapping_block(CI_WORKFLOW.read_text(), "jenkins_preflight", 2)
+        route = next(line for line in job.splitlines() if line.strip().startswith("runs-on:"))
+        self.assertIn("needs.jenkins_checks.outputs.request != format('gh-{0}-{1}', github.run_id, github.run_attempt)", route)
+        self.assertIn("""&& '["self-hosted","qcs"]' || '["ubuntu-latest"]'""", route)
+        for key in ("JOB_URL", "USER", "API_TOKEN"):
+            self.assertIn(f"runner.environment == 'self-hosted' && secrets.JENKINS_{key} || ''", job)
+
+    def test_incremental_plan_requires_each_selected_check(self):
+        mismatch = runpy.run_path(str(WORKSPACE_ROOT / "scripts/jenkins/github/github_bridge.py"))["plan_mismatch"]
+        expected = {"incremental": ["test-starry-riscv64-qemu"], "required": {
+            "starry": {"suite-pid1": "starry-qemu-riscv64", "starry-ktest-riscv64": "starry-ktest-riscv64"}}}
+
+        def accepts(*ids):
+            selected = {"starry": [{"id": key} for key in ids]}
+            return not mismatch(expected, selected)
+
+        self.assertFalse(accepts("starry-ktest-riscv64"))
+        self.assertFalse(accepts("suite-other", "starry-ktest-riscv64"))
+        self.assertTrue(accepts("suite-pid1", "starry-ktest-riscv64"))
+        self.assertTrue(accepts("starry-qemu-riscv64", "starry-ktest-riscv64"))
+
+
+    def test_selected_checks_and_images_must_finish(self):
+        gate = workflow_step_script("Verify selected CI jobs")
+        phases = ("static", "workspace", "arceos", "starry", "axvisor")
+        plan = {phase + "_required": "false" for phase in phases}
+        plan.update(static_required="true", jenkins_checks='{"incremental":["run-clippy"]}',
+                    images=json.dumps({"missing": ["base", "axvisor-lvz"], "starry": []}))
+        jobs = {"plan_ci": dict(result="success", outputs=plan),
+                "ci_configuration": dict(result="success"),
+                "jenkins_checks": dict(result="success")}
+        for phase in phases:
+            jobs[phase + "_checks"] = dict(result="skipped")
+        jobs["static_checks"] = dict(result="success")
+        jobs["jenkins_preflight"] = dict(result="skipped")
+        jobs["jenkins_monitor"] = dict(result="success")
+        for image in ("base", "starry", "axvisor_lvz", "formal_verification"):
+            jobs["prepare_" + image] = dict(result="success" if image in ("base", "axvisor_lvz") else "skipped")
+            jobs["publish_" + image] = dict(result="skipped")
+
+        def accepts(**overrides):
+            changed = jobs | {name: dict(jobs[name], result=value) for name, value in overrides.items()}
+            result = subprocess.run(["python3", "-c", gate], capture_output=True,
+                                    env=dict(os.environ, RESULTS=json.dumps(changed), PUBLISH="false",
+                                             GITHUB_STEP_SUMMARY=os.devnull))
+            self.assertFalse(result.stderr, result.stderr)
+            return result.returncode == 0
+
+        self.assertTrue(accepts())
+        for job in ("prepare_base", "prepare_axvisor_lvz", "jenkins_checks", "static_checks"):
+            for status in ("skipped", "failure", "cancelled"):
+                with self.subTest(job=job, status=status):
+                    self.assertFalse(accepts(**{job: status}))
+        for phase in phases[1:]:
+            name = phase + "_checks"
+            self.assertFalse(accepts(**{name: "success"}))
+            plan[phase + "_required"] = "true"
+            for status in ("failure", "skipped", "cancelled"):
+                self.assertFalse(accepts(**{name: status}))
+            self.assertFalse(accepts(**{name: "success"}))
+            self.assertTrue(accepts(**{name: "success"}, jenkins_preflight="success"))
+            self.assertFalse(accepts(**{name: "success"}, jenkins_preflight="failure"))
+            plan[phase + "_required"] = "false"
+        plan["jenkins_checks"] = "{}"
+        jobs["jenkins_monitor"] = dict(result="skipped")
+        self.assertFalse(accepts())
+        self.assertTrue(accepts(jenkins_checks="skipped"))
+        plan.clear()
+        plan.update(mirror="123", should_run="false")
+        for name in jobs.keys() - {"plan_ci"}:
+            jobs[name]["result"] = "skipped"
+        self.assertTrue(accepts())
+        self.assertFalse(accepts(plan_ci="failure"))
+        self.assertFalse(accepts(jenkins_checks="success"))
 
 
 class WorkflowConcurrencyTests(unittest.TestCase):
@@ -726,6 +873,7 @@ def run_route(
     *,
     event_name: str,
     head_repository: str = "rcore-os/tgoskits",
+    head_ref: str = "fix/qemu-forward-progress",
     push_runs: str = "",
     has_active_matrix: str = "false",
     active_matrix_run_ids: str = "",
@@ -736,6 +884,9 @@ def run_route(
     run_query_exit: str = "0",
     job_query_exit: str = "0",
     push_runs_after_query: int = 1,
+    marker_after_query: int = 1,
+    jobs: tuple | list = (),
+    base_marker: str = "ci-base-2-" + "a" * 40,
 ) -> RouteResult:
     script = route_script()
     with tempfile.TemporaryDirectory() as temp_dir_name:
@@ -762,7 +913,11 @@ def run_route(
                 "HEAD_REPOSITORY": head_repository,
                 "HEAD_SHA": "fc2a957ef330a39ef673d7364db1909fdbfe2821",
                 "PATH": f"{bin_dir}{os.pathsep}{env['PATH']}",
-                "PR_HEAD_REF": "fix/qemu-forward-progress",
+                "PR_BASE_SHA": "a" * 40,
+                "FAKE_BASE_MARKER": base_marker,
+                "FAKE_JOBS": json.dumps({"jobs": jobs}),
+                "FAKE_MARKER_AFTER_QUERY": str(marker_after_query),
+                "PR_HEAD_REF": head_ref,
                 "FAKE_ACTIVE_MATRIX_RUN_IDS": active_matrix_run_ids,
                 "FAKE_GH_LOG": str(gh_log),
                 "FAKE_HAS_ACTIVE_MATRIX": has_active_matrix,
@@ -877,8 +1032,18 @@ if "actions/workflows/ci.yml/runs" in arguments:
     if query_count >= int(os.environ["FAKE_PUSH_RUNS_AFTER_QUERY"]):
         print(os.environ["FAKE_PUSH_RUNS"])
     sys.exit(int(os.environ["FAKE_RUN_QUERY_EXIT"]))
+if "/actions/runs/" in arguments and "/artifacts" in arguments:
+    count = Path(os.environ["FAKE_STATE_DIR"]) / "marker-query-count"
+    queries = (int(count.read_text()) if count.exists() else 0) + 1
+    count.write_text(str(queries))
+    if queries >= int(os.environ["FAKE_MARKER_AFTER_QUERY"]):
+        print(os.environ["FAKE_BASE_MARKER"])
+    sys.exit(0)
 if "/actions/runs/" in arguments and "/jobs" in arguments:
     run_id = arguments.split("/actions/runs/", maxsplit=1)[1].split("/", maxsplit=1)[0]
+    if "filter=all" in arguments:
+        print(os.environ["FAKE_JOBS"])
+        sys.exit(int(os.environ["FAKE_JOB_QUERY_EXIT"]))
     active_run_ids = os.environ["FAKE_ACTIVE_MATRIX_RUN_IDS"].split(",")
     if run_id in active_run_ids or os.environ["FAKE_HAS_ACTIVE_MATRIX"] == "true":
         print("501")
@@ -887,7 +1052,7 @@ if "/actions/runs/" in arguments:
     run_id = arguments.split("/actions/runs/", maxsplit=1)[1].split()[0]
     print(
         f'{os.environ["FAKE_PUSH_RUN_STATUS"]}\t'
-        f'{os.environ["FAKE_PUSH_RUN_IS_USABLE"]}'
+        f'{os.environ["FAKE_PUSH_RUN_IS_USABLE"]}\t2'
     )
     if run_id in os.environ["FAKE_PUSH_RUN_QUERY_FAIL_IDS"].split(","):
         sys.exit(1)

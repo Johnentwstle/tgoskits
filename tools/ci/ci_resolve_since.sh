@@ -8,6 +8,7 @@ is_empty_or_zero_sha() {
   [ -z "$value" ] || [ "$value" = "0000000000000000000000000000000000000000" ]
 }
 
+pr_base_sha=""
 if [ "${EVENT_NAME:-}" = "push" ] \
   && [[ "${GIT_REF:-}" == refs/heads/* ]] \
   && [ "$GIT_REF" != "refs/heads/dev" ] \
@@ -31,15 +32,38 @@ if [ "${EVENT_NAME:-}" = "push" ] \
   # Keep the bounded checkout: unavailable ancestry means full CI.
   # Stale or ambiguous PR metadata is not evidence of a default-branch
   # target. Only a confirmed empty query may use that fork point.
-  if [ "$no_open_pr" = true ] && [ -n "${DEFAULT_BRANCH:-}" ]; then
-    if candidate="$(gh api --method GET \
-      "repos/${GITHUB_REPOSITORY}/compare/${DEFAULT_BRANCH}...${HEAD_SHA}" \
+  target="$since_ref"
+  if [ "$no_open_pr" = true ]; then
+    target="${DEFAULT_BRANCH:-}"
+  fi
+  since_ref=""
+  if [ -n "$target" ]; then
+    # A PR target can advance independently of its topic. Send the actual
+    # fork point so Jenkins can verify it as an ancestor of the pushed SHA.
+    if [ "$no_open_pr" = false ] && candidate="$(git merge-base --all HEAD "$target" 2>/dev/null)"; then
+      # Compare returns only one SHA. Never discard locally known ambiguity.
+      if [[ "$candidate" =~ ^[0-9a-f]{40}$ ]]; then
+        since_ref="$candidate"
+      fi
+    elif candidate="$(gh api --method GET \
+      "repos/${GITHUB_REPOSITORY}/compare/${target}...${HEAD_SHA}" \
       --jq '.merge_base_commit.sha')" \
-      && [[ "$candidate" =~ ^[0-9a-fA-F]{40}$ ]] \
-      && verified="$(git merge-base HEAD "$candidate" 2>/dev/null)" \
-      && [ "$verified" = "$candidate" ]; then
-      since_ref="$candidate"
+      && [[ "$candidate" =~ ^[0-9a-fA-F]{40}$ ]]; then
+      if git merge-base --is-ancestor "$candidate" HEAD 2>/dev/null; then
+        since_ref="$candidate"
+      elif [ "$no_open_pr" = false ] && [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+        # Compare identified the fork point but the bounded checkout cannot prove it.
+        # Keep full CI and let only the same PR target reuse that plan.
+        pr_base_sha="$target"
+      fi
     fi
+  fi
+  # Record the exact PR target, not its fork point or a default-branch guess.
+  if [ "$no_open_pr" = false ] && [ -n "$since_ref" ]; then
+    pr_base_sha="$target"
+  fi
+  if [ -n "$pr_base_sha" ]; then
+    printf '%s\n' "$pr_base_sha" > "${RUNNER_TEMP:?}/ci-pr-base"
   fi
   if [ -z "$since_ref" ]; then
     echo "::warning::Cannot verify the complete topic range; using full CI"
@@ -61,6 +85,7 @@ if [ "${EVENT_NAME:-}" = "push" ] \
 fi
 
 {
+  echo "pr_base_sha=${pr_base_sha}"
   echo "since_ref=${since_ref}"
   echo "save_cache=${save_cache}"
 } >> "$GITHUB_OUTPUT"

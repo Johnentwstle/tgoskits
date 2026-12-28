@@ -38,6 +38,7 @@ on:
       - "platforms/**"
       - "tests/**"
       - "tools/**"
+      - "scripts/jenkins/**"
       - "!**/*.md"
   workflow_dispatch:
     inputs:
@@ -72,10 +73,12 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       actions: read
+      checks: read
       contents: read
       pull-requests: read
     outputs:
       should_run: ${{ steps.route.outputs.should_run }}
+      mirror: ${{ steps.route.outputs.mirror }}
       since_ref: ${{ steps.since.outputs.since_ref }}
       save_cache: ${{ steps.since.outputs.save_cache }}
       workspace_packages: ${{ steps.matrix.outputs.workspace_packages }}
@@ -84,6 +87,7 @@ jobs:
       static_required: ${{ steps.matrix.outputs.static_required }}
       workspace_matrix: ${{ steps.matrix.outputs.workspace_matrix }}
       workspace_required: ${{ steps.matrix.outputs.workspace_required }}
+      jenkins_checks: ${{ steps.matrix.outputs.jenkins_checks }}
       arceos_matrix: ${{ steps.matrix.outputs.arceos_matrix }}
       arceos_required: ${{ steps.matrix.outputs.arceos_required }}
       starry_matrix: ${{ steps.matrix.outputs.starry_matrix }}
@@ -98,14 +102,21 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name || '' }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
           PR_HEAD_REF: ${{ github.event.pull_request.head.ref || '' }}
         run: |
           set -euo pipefail
 
+          # Mainline pushes use the previous commit and never publish a PR base marker.
           should_run=true
           if [ "$EVENT_NAME" = "pull_request" ] \
-            && [ "$HEAD_REPOSITORY" = "$GITHUB_REPOSITORY" ]; then
-            for ((attempt = 1; attempt <= 10; attempt++)); do
+            && [ "$HEAD_REPOSITORY" = "$GITHUB_REPOSITORY" ] \
+            && [[ "$PR_HEAD_REF" != dev && "$PR_HEAD_REF" != main ]] \
+            && [[ "$PR_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            # A push may be visible well before a runner has checked out the PR base.
+            marker_waits=0
+            plan_query_errors=0
+            for ((attempt = 1; ; attempt++)); do
               push_runs=""
               if ! push_runs="$(
                 gh api \
@@ -120,7 +131,6 @@ jobs:
                     .event == "push"
                     and .head_sha == env.HEAD_SHA
                     and .head_branch == env.PR_HEAD_REF
-                    and .conclusion != "cancelled"
                   ) | [.id, .run_number, .html_url] | @tsv' 2>&1
               )"; then
                 echo "::warning::Failed to query matching branch push runs: ${push_runs}"
@@ -136,84 +146,133 @@ jobs:
                 break
               fi
 
-              reusable_push_runs=""
-              route_query_failed=false
-              while IFS=$'\t' read -r run_id run_number run_url; do
-                if [ -z "$run_id" ]; then
-                  continue
-                fi
-                if ! push_run_state="$(
-                  gh api \
-                    --method GET \
-                    "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}" \
-                    --jq '[.status, (.conclusion != "cancelled")] | @tsv' 2>&1
-                )"; then
-                  echo "::warning::Failed to recheck branch push run #${run_number}: ${push_run_state}"
-                  route_query_failed=true
-                  continue
-                fi
-                IFS=$'\t' read -r current_status push_run_is_usable <<< "$push_run_state"
-                if [ "$push_run_is_usable" != "true" ]; then
-                  continue
-                fi
-
-                # Push routing is canonical, so an unfinished matching run owns
-                # validation before GitHub materializes its matrix jobs.
-                case "$current_status" in
-                  queued|pending|in_progress|waiting|requested)
-                    ;;
-                  completed)
-                    if ! active_matrix_jobs="$(
-                      gh api \
-                        --method GET \
-                        --paginate \
-                        "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs" \
-                        -f filter=latest \
-                        -f per_page=100 \
-                        --jq '.jobs[] | select(
-                          .name != "Plan CI"
-                          and .name != "CI Configuration"
-                          and (.name | startswith("Images / ") | not)
-                          and .conclusion != "skipped"
-                          and .conclusion != "cancelled"
-                        ) | .id' 2>&1
-                    )"; then
-                      echo "::warning::Failed to inspect branch push run #${run_number}: ${active_matrix_jobs}"
-                      route_query_failed=true
-                      continue
-                    fi
-                    if [ -z "$active_matrix_jobs" ]; then
-                      continue
-                    fi
-                    ;;
-                  *)
-                    continue
-                    ;;
-                esac
-
-                if [ -n "$reusable_push_runs" ]; then
-                  reusable_push_runs+=$'\n'
-                fi
-                reusable_push_runs+="- #${run_number} (${current_status}): ${run_url}"
-              done <<< "$push_runs"
-
-              if [ "$route_query_failed" = "true" ]; then
+              # Only the newest matching run can own this head.
+              latest="$(sort -nr -k1,1 <<< "$push_runs" | sed -n '1p')"
+              IFS=$'\t' read -r run_id run_number run_url <<< "$latest"
+              [[ "$run_id" =~ ^[0-9]+$ ]] || break
+              if ! push_run_state="$(
+                gh api \
+                  --method GET \
+                  "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}" \
+                  --jq '[.status, (.status != "completed" or .conclusion == "success"), .run_attempt] | @tsv' 2>&1
+              )"; then
+                echo "::warning::Failed to recheck branch push run #${run_number}: ${push_run_state}"
                 break
               fi
-              if [ -n "$reusable_push_runs" ]; then
-                should_run=false
-                {
-                  echo "## Duplicate pull request CI skipped"
-                  echo ""
-                  echo "A branch push run already owns validation for this pull request head commit."
-                  echo ""
-                  echo "$reusable_push_runs"
-                } >> "$GITHUB_STEP_SUMMARY"
+              IFS=$'\t' read -r current_status push_run_is_usable push_attempt <<< "$push_run_state"
+              if [ "$push_run_is_usable" != "true" ] || ! [[ "$push_attempt" =~ ^[1-9][0-9]*$ ]]; then
+                break
               fi
+
+              case "$current_status" in
+                queued|pending|in_progress|waiting|requested)
+                  ;;
+                completed)
+                  if ! active_matrix_jobs="$(
+                    gh api \
+                      --method GET \
+                      --paginate \
+                      "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs" \
+                      -f filter=latest \
+                      -f per_page=100 \
+                      --jq '.jobs[] | select(
+                        .name != "Plan CI"
+                        and .name != "CI Configuration"
+                        and .name != "CI gate"
+                        and (.name | startswith("Images / ") | not)
+                        and .conclusion == "success"
+                      ) | .id' 2>&1
+                  )"; then
+                    echo "::warning::Failed to inspect branch push run #${run_number}: ${active_matrix_jobs}"
+                    break
+                  fi
+                  if [ -z "$active_matrix_jobs" ]; then
+                    break
+                  fi
+                  ;;
+                *)
+                  break
+                  ;;
+              esac
+
+              # A failed-jobs rerun can inherit Plan CI from an earlier attempt.
+              if ! markers="$(gh api --method GET --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/artifacts" \
+                -f per_page=100 --jq '.artifacts[] | select(.expired == false and (.name | startswith("ci-base-"))) | .name')"; then
+                break
+              fi
+              plan_attempt=$push_attempt
+              if (( push_attempt > 1 )) && [[ -n "$markers" && "$markers" != *"ci-base-$push_attempt-"* ]]; then
+                # Require evidence of the current attempt, and never look past
+                # a newer failed, pending or unverified plan.
+                if ! inherited="$(gh api --method GET --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs" \
+                  -f filter=all -f per_page=100 | jq -sr --argjson current "$push_attempt" '
+                    [.[].jobs[]] |
+                    select(any(.[]; .run_attempt == $current and .name != "Plan CI" and
+                      (.status == "in_progress" or .status == "completed"))) |
+                    map(select(.name == "Plan CI")) | max_by(.run_attempt) |
+                    select(.conclusion == "success" and .run_attempt < $current) | .run_attempt')"; then
+                  break
+                fi
+                if [[ "$inherited" =~ ^[1-9][0-9]*$ ]]; then
+                  plan_attempt=$inherited
+                fi
+              fi
+              marker="ci-base-$plan_attempt-$PR_BASE_SHA"
+              proof="$(grep "^ci-base-$plan_attempt-" <<< "$markers" || true)"
+              if [ "$proof" != "$marker" ]; then
+                # A different verified base is conclusive. Only wait for missing evidence.
+                if [ -n "$proof" ] || [ "$current_status" = completed ]; then
+                  break
+                fi
+                # A queued Plan CI may take longer than the normal artifact propagation window.
+                if (( marker_waits >= 12 )); then
+                  if [ "$current_status" = in_progress ]; then
+                    if ! pending_plan="$(gh api --method GET --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs" \
+                      -f filter=all -f per_page=100 | jq -sr --argjson attempt "$push_attempt" '
+                        any(.[].jobs[]; .run_attempt == $attempt and .name == "Plan CI" and
+                          (.status == "queued" or .status == "waiting" or .status == "pending" or .status == "in_progress"))')"; then
+                      echo "::warning::Unable to check Plan CI for push #$run_number."
+                      plan_query_errors=$((plan_query_errors + 1))
+                      if (( plan_query_errors >= 3 )); then
+                        break
+                      fi
+                    else
+                      plan_query_errors=0
+                      [ "$pending_plan" = true ] || break
+                    fi
+                  fi
+                  if (( marker_waits >= 80 )); then
+                    echo "::warning::Push #$run_number has not published its plan. Running independent PR checks."
+                    break
+                  fi
+                fi
+                sleep "$((marker_waits < 3 ? 2 << marker_waits : 15))"
+                marker_waits=$((marker_waits + 1))
+                continue
+              fi
+              should_run=false
+              echo "mirror_attempt=$push_attempt" >> "$GITHUB_OUTPUT"
+              echo "mirror=$run_id" >> "$GITHUB_OUTPUT"
+              {
+                echo "## Duplicate pull request CI skipped"
+                echo ""
+                echo "Following branch push #${run_number} (${current_status}) at ${run_url}"
+              } >> "$GITHUB_STEP_SUMMARY"
               break
             done
           fi
           echo "should_run=${should_run}" >> "$GITHUB_OUTPUT"
+
+      - name: Follow matching push CI
+        if: steps.route.outputs.mirror
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PUSH_RUN: ${{ steps.route.outputs.mirror }}
+          PUSH_ATTEMPT: ${{ steps.route.outputs.mirror_attempt }}
+        run: |
+          gh run watch "$PUSH_RUN" --exit-status --interval 30
+          test "$(gh api "repos/$GH_REPO/actions/runs/$PUSH_RUN" --jq 'select(.conclusion == "success") | .run_attempt')" = "$PUSH_ATTEMPT"
 
       - name: Checkout code
         if: steps.route.outputs.should_run == 'true'
@@ -235,10 +294,33 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
         run: bash tools/ci/ci_resolve_since.sh
 
+      - name: Select Jenkins CI for trusted revisions
+        id: jenkins
+        if: >-
+          steps.route.outputs.should_run == 'true' &&
+          github.repository == 'rcore-os/tgoskits' &&
+          vars.JENKINS_CI_ENABLED != 'false' &&
+          github.actor != 'dependabot[bot]' &&
+          (startsWith(github.ref, 'refs/heads/') ||
+           (github.event_name == 'pull_request' &&
+            github.event.pull_request.head.repo.full_name == github.repository))
+        env:
+          BRIDGE_REF: ${{ github.event.pull_request.base.sha || github.sha }}
+        run: |
+          # During rollout a PR base can predate the trusted bridge scripts.
+          if git cat-file -e "$BRIDGE_REF:scripts/jenkins/github/github_bridge.py" &&
+             git cat-file -e "$BRIDGE_REF:scripts/jenkins/github/github_gate.py" &&
+             git cat-file -e "$BRIDGE_REF:scripts/jenkins/pipelines/pipeline.groovy" &&
+             git grep -q -e EXPECTED_JENKINS_PLAN "$BRIDGE_REF" -- scripts/jenkins/github/github_bridge.py; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Plan check matrices
         id: matrix
         if: steps.route.outputs.should_run == 'true'
         uses: ./.github/actions/ci-plan
+        env:
+          JENKINS_CI: ${{ steps.jenkins.outputs.enabled }}
         with:
           mode: main
           git-ref: ${{ github.ref }}
@@ -248,6 +330,15 @@ jobs:
           head-repository: ${{ github.event.pull_request.head.repo.full_name || '' }}
           base-ref: ${{ github.base_ref }}
           since-ref: ${{ steps.since.outputs.since_ref }}
+
+      - name: Record verified PR base for push reuse
+        if: github.event_name == 'push' && steps.since.outputs.pr_base_sha != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-base-${{ github.run_attempt }}-${{ steps.since.outputs.pr_base_sha }}
+          path: ${{ runner.temp }}/ci-pr-base
+          retention-days: 1
 
   publish_base:
     name: Images / publish / base
@@ -419,12 +510,12 @@ jobs:
             run_ci_tests=true
           elif ! merge_base="$(git merge-base "$SINCE_REF" HEAD 2>/dev/null)"; then
             run_ci_tests=true
-          elif git diff --name-only "$merge_base" HEAD -- \
-            .github tools/ci tools/axbuild tools/xtask apps tests components/virtualization/axvm/tests/guests/virq \
-            | grep -q .; then
+          elif ! git diff --quiet "$merge_base" HEAD -- \
+            .github scripts/jenkins tools/ci tools/axbuild tools/xtask apps tests components/virtualization/axvm/tests/guests/virq; then
             run_ci_tests=true
           fi
           if [ "$run_ci_tests" = "true" ]; then
+            python3 -m unittest discover -s scripts/jenkins/tests
             test_log="$RUNNER_TEMP/ci-tests.log"
             if ! python3 -m unittest discover \
               -s tools/ci -p 'test_ci_*.py' >"$test_log" 2>&1; then
@@ -438,19 +529,102 @@ jobs:
             }
           fi
 
-  static_checks:
-    name: Preflight
-    needs: [plan_ci, publish_base, prepare_base]
+  jenkins_checks:
+    name: Jenkins / Trigger
+    needs: [plan_ci, ci_configuration]
     if: >-
       !cancelled() && needs.plan_ci.result == 'success' &&
+      needs.ci_configuration.result == 'success' &&
+      needs.plan_ci.outputs.jenkins_checks != '' && needs.plan_ci.outputs.jenkins_checks != '{}' &&
+      github.repository == 'rcore-os/tgoskits' && github.actor != 'dependabot[bot]' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, qcs]
+    outputs:
+      build: ${{ steps.build.outputs.build }}
+      request: ${{ steps.build.outputs.request }}
+      checks: ${{ steps.build.outputs.checks }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      checks: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          path: bridge
+          sparse-checkout: scripts/jenkins
+      - name: Submit Jenkins and verify the check on this commit
+        id: build
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          JENKINS_APP_SLUG: ${{ vars.JENKINS_APP_SLUG }}
+          EXPECTED_JENKINS_PLAN: ${{ needs.plan_ci.outputs.jenkins_checks }}
+          TEST_SELECTION: ${{ fromJSON(needs.plan_ci.outputs.jenkins_checks).incremental && 'incremental' || 'full' }}
+          TEST_BASE_SHA: ${{ needs.plan_ci.outputs.since_ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          TEST_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          JENKINS_JOB_URL: ${{ secrets.JENKINS_JOB_URL }}
+          JENKINS_USER: ${{ secrets.JENKINS_USER }}
+          JENKINS_API_TOKEN: ${{ secrets.JENKINS_API_TOKEN }}
+        run: exec python3 bridge/scripts/jenkins/github/github_bridge.py --handoff
+
+  jenkins_preflight:
+    name: Verify Preflight
+    outputs:
+      handoff: ${{ steps.preflight.outputs.handoff }}
+    needs: [plan_ci, jenkins_checks]
+    if: >-
+      needs.jenkins_checks.result == 'success' &&
+      (needs.plan_ci.outputs.workspace_required == 'true' ||
+       needs.plan_ci.outputs.arceos_required == 'true' ||
+       needs.plan_ci.outputs.starry_required == 'true' ||
+       needs.plan_ci.outputs.axvisor_required == 'true')
+    # Only a rerun reusing a previous Trigger may submit a retry.
+    runs-on: ${{ fromJSON(needs.jenkins_checks.outputs.request != format('gh-{0}-{1}', github.run_id, github.run_attempt) && '["self-hosted","qcs"]' || '["ubuntu-latest"]') }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      checks: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          sparse-checkout: scripts/jenkins
+      - name: Wait for delegated Preflight before native tests
+        id: preflight
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          JENKINS_APP_SLUG: ${{ vars.JENKINS_APP_SLUG }}
+          TEST_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          REQUEST_ID: ${{ needs.jenkins_checks.outputs.request }}
+          SELECTED: ${{ needs.jenkins_checks.outputs.checks }}
+          ORIGINAL_BUILD: ${{ needs.jenkins_checks.outputs.build }}
+          JENKINS_JOB_URL: ${{ runner.environment == 'self-hosted' && secrets.JENKINS_JOB_URL || '' }}
+          JENKINS_USER: ${{ runner.environment == 'self-hosted' && secrets.JENKINS_USER || '' }}
+          JENKINS_API_TOKEN: ${{ runner.environment == 'self-hosted' && secrets.JENKINS_API_TOKEN || '' }}
+        run: python3 scripts/jenkins/github/github_gate.py --preflight
+
+  static_checks:
+    name: Preflight
+    needs: [plan_ci, ci_configuration, publish_base, prepare_base]
+    if: >-
+      !cancelled() &&
       needs.publish_base.result != 'failure' && needs.prepare_base.result != 'failure' &&
+      needs.plan_ci.result == 'success' && needs.ci_configuration.result == 'success' &&
       needs.plan_ci.outputs.should_run == 'true' &&
       needs.plan_ci.outputs.static_required == 'true'
     uses: ./.github/workflows/reusable-check-matrix.yml
+    permissions:
+      contents: read
+      actions: read
+      packages: read
     with:
-      images: ${{ needs.plan_ci.outputs.images }}
-      matrix_json: ${{ needs.plan_ci.outputs.static_matrix }}
       fail_fast: true
+      images: ${{ needs.plan_ci.outputs.images }}
+      matrix_json: ${{ needs.plan_ci.outputs.static_required == 'true' && needs.plan_ci.outputs.static_matrix || '' }}
       save_cache: ${{ needs.plan_ci.outputs.save_cache == 'true' }}
       since_ref: ${{ needs.plan_ci.outputs.since_ref }}
 
@@ -460,6 +634,7 @@ jobs:
       - plan_ci
       - ci_configuration
       - static_checks
+      - jenkins_preflight
       - publish_base
       - prepare_base
       - publish_axvisor_lvz
@@ -472,13 +647,19 @@ jobs:
       needs.ci_configuration.result == 'success' &&
       needs.plan_ci.outputs.should_run == 'true' &&
       needs.plan_ci.outputs.workspace_required == 'true' &&
+      (needs.jenkins_preflight.result == 'success' ||
+       (needs.jenkins_preflight.result == 'skipped' && needs.plan_ci.outputs.jenkins_checks == '{}')) &&
       (needs.static_checks.result == 'success' ||
-       needs.static_checks.result == 'skipped')
+       (needs.static_checks.result == 'skipped' && needs.plan_ci.outputs.static_required == 'false'))
     uses: ./.github/workflows/reusable-check-matrix.yml
+    permissions:
+      contents: read
+      actions: read
+      packages: read
     with:
-      images: ${{ needs.plan_ci.outputs.images }}
-      matrix_json: ${{ needs.plan_ci.outputs.workspace_matrix }}
       fail_fast: false
+      images: ${{ needs.plan_ci.outputs.images }}
+      matrix_json: ${{ needs.plan_ci.outputs.workspace_required == 'true' && needs.plan_ci.outputs.workspace_matrix || '' }}
       save_cache: ${{ needs.plan_ci.outputs.save_cache == 'true' }}
       since_ref: ${{ needs.plan_ci.outputs.since_ref }}
 
@@ -488,6 +669,7 @@ jobs:
       - plan_ci
       - ci_configuration
       - static_checks
+      - jenkins_preflight
       - publish_base
       - prepare_base
       - publish_axvisor_lvz
@@ -500,22 +682,29 @@ jobs:
       needs.ci_configuration.result == 'success' &&
       needs.plan_ci.outputs.should_run == 'true' &&
       needs.plan_ci.outputs.arceos_required == 'true' &&
+      (needs.jenkins_preflight.result == 'success' ||
+       (needs.jenkins_preflight.result == 'skipped' && needs.plan_ci.outputs.jenkins_checks == '{}')) &&
       (needs.static_checks.result == 'success' ||
-       needs.static_checks.result == 'skipped')
+       (needs.static_checks.result == 'skipped' && needs.plan_ci.outputs.static_required == 'false'))
     uses: ./.github/workflows/reusable-check-matrix.yml
+    permissions:
+      contents: read
+      actions: read
+      packages: read
     with:
-      images: ${{ needs.plan_ci.outputs.images }}
-      matrix_json: ${{ needs.plan_ci.outputs.arceos_matrix }}
       fail_fast: false
+      images: ${{ needs.plan_ci.outputs.images }}
+      matrix_json: ${{ needs.plan_ci.outputs.arceos_required == 'true' && needs.plan_ci.outputs.arceos_matrix || '' }}
       save_cache: ${{ needs.plan_ci.outputs.save_cache == 'true' }}
       since_ref: ${{ needs.plan_ci.outputs.since_ref }}
 
   starry_checks:
-    name: Starry
+    name: StarryOS
     needs:
       - plan_ci
       - ci_configuration
       - static_checks
+      - jenkins_preflight
       - publish_base
       - prepare_base
       - publish_starry
@@ -528,14 +717,19 @@ jobs:
       needs.ci_configuration.result == 'success' &&
       needs.plan_ci.outputs.should_run == 'true' &&
       needs.plan_ci.outputs.starry_required == 'true' &&
+      (needs.jenkins_preflight.result == 'success' ||
+       (needs.jenkins_preflight.result == 'skipped' && needs.plan_ci.outputs.jenkins_checks == '{}')) &&
       (needs.static_checks.result == 'success' ||
-       needs.static_checks.result == 'skipped')
+       (needs.static_checks.result == 'skipped' && needs.plan_ci.outputs.static_required == 'false'))
     uses: ./.github/workflows/reusable-check-matrix.yml
+    permissions:
+      contents: read
+      actions: read
+      packages: read
     with:
-      images: ${{ needs.plan_ci.outputs.images }}
-      matrix_json: ${{ needs.plan_ci.outputs.starry_matrix }}
-      # Keep independent QEMU and board evidence when one hardware case fails.
       fail_fast: false
+      images: ${{ needs.plan_ci.outputs.images }}
+      matrix_json: ${{ needs.plan_ci.outputs.starry_required == 'true' && needs.plan_ci.outputs.starry_matrix || '' }}
       save_cache: ${{ needs.plan_ci.outputs.save_cache == 'true' }}
       since_ref: ${{ needs.plan_ci.outputs.since_ref }}
     secrets:
@@ -548,6 +742,7 @@ jobs:
       - plan_ci
       - ci_configuration
       - static_checks
+      - jenkins_preflight
       - publish_base
       - prepare_base
       - publish_axvisor_lvz
@@ -560,13 +755,147 @@ jobs:
       needs.ci_configuration.result == 'success' &&
       needs.plan_ci.outputs.should_run == 'true' &&
       needs.plan_ci.outputs.axvisor_required == 'true' &&
+      (needs.jenkins_preflight.result == 'success' ||
+       (needs.jenkins_preflight.result == 'skipped' && needs.plan_ci.outputs.jenkins_checks == '{}')) &&
       (needs.static_checks.result == 'success' ||
-       needs.static_checks.result == 'skipped')
+       (needs.static_checks.result == 'skipped' && needs.plan_ci.outputs.static_required == 'false'))
     uses: ./.github/workflows/reusable-check-matrix.yml
+    permissions:
+      contents: read
+      actions: read
+      packages: read
     with:
-      images: ${{ needs.plan_ci.outputs.images }}
-      matrix_json: ${{ needs.plan_ci.outputs.axvisor_matrix }}
-      # Independent board and QEMU targets must retain their own failure evidence.
       fail_fast: false
+      images: ${{ needs.plan_ci.outputs.images }}
+      matrix_json: ${{ needs.plan_ci.outputs.axvisor_required == 'true' && needs.plan_ci.outputs.axvisor_matrix || '' }}
       save_cache: ${{ needs.plan_ci.outputs.save_cache == 'true' }}
       since_ref: ${{ needs.plan_ci.outputs.since_ref }}
+
+  jenkins_monitor:
+    name: Jenkins / Results
+    needs: [jenkins_checks, jenkins_preflight]
+    env:
+      RETRY_HANDOFF: ${{ needs.jenkins_preflight.outputs.handoff }}
+    # A failed retrying Preflight may have posted before losing its output.
+    # Without its handoff, leave this run failed rather than submit twice.
+    if: >-
+      !cancelled() && needs.jenkins_checks.result == 'success' &&
+      (needs.jenkins_preflight.result != 'failure' ||
+       needs.jenkins_preflight.outputs.handoff == format('gh-{0}-{1}', github.run_id, github.run_attempt) ||
+       needs.jenkins_checks.outputs.request == format('gh-{0}-{1}', github.run_id, github.run_attempt))
+    outputs:
+      handoff: ${{ steps.verify.outputs.handoff }}
+    # Only a rerun that reuses an earlier Trigger may need intranet access.
+    runs-on: ${{ fromJSON(needs.jenkins_preflight.outputs.handoff != format('gh-{0}-{1}', github.run_id, github.run_attempt) && needs.jenkins_checks.outputs.request != format('gh-{0}-{1}', github.run_id, github.run_attempt) && '["self-hosted","qcs"]' || '["ubuntu-latest"]') }}
+    timeout-minutes: 265
+    permissions:
+      contents: read
+      checks: read
+    steps:
+      - uses: actions/checkout@v6
+        if: needs.jenkins_checks.result == 'success'
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          sparse-checkout: scripts/jenkins
+      - name: Follow Jenkins checks or hand off a retry
+        id: verify
+        if: needs.jenkins_checks.result == 'success'
+        env: &jenkins_check_env
+          GITHUB_TOKEN: ${{ github.token }}
+          JENKINS_APP_SLUG: ${{ vars.JENKINS_APP_SLUG }}
+          TEST_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          TEST_SELECTION: ci
+          REQUEST_ID: ${{ needs.jenkins_checks.outputs.request }}
+          SELECTED: ${{ needs.jenkins_checks.outputs.checks }}
+          ORIGINAL_BUILD: ${{ needs.jenkins_checks.outputs.build }}
+          JENKINS_JOB_URL: ${{ runner.environment == 'self-hosted' && secrets.JENKINS_JOB_URL || '' }}
+          JENKINS_USER: ${{ runner.environment == 'self-hosted' && secrets.JENKINS_USER || '' }}
+          JENKINS_API_TOKEN: ${{ runner.environment == 'self-hosted' && secrets.JENKINS_API_TOKEN || '' }}
+        run: python3 scripts/jenkins/github/github_gate.py --monitor
+
+  gate:
+    name: CI gate
+    if: "!cancelled()"
+    needs:
+      - plan_ci
+      - ci_configuration
+      - publish_base
+      - prepare_base
+      - publish_starry
+      - prepare_starry
+      - publish_axvisor_lvz
+      - prepare_axvisor_lvz
+      - publish_formal_verification
+      - prepare_formal_verification
+      - static_checks
+      - jenkins_preflight
+      - workspace_checks
+      - arceos_checks
+      - starry_checks
+      - axvisor_checks
+      - jenkins_checks
+      - jenkins_monitor
+    # A repeated failure can reuse a successful handoff from an older attempt.
+    runs-on: ${{ fromJSON(startsWith(needs.jenkins_monitor.outputs.handoff, 'gh-') && needs.jenkins_monitor.outputs.handoff != format('gh-{0}-{1}', github.run_id, github.run_attempt) && '["self-hosted","qcs"]' || '["ubuntu-latest"]') }}
+    env:
+      RETRY_HANDOFF: ${{ needs.jenkins_monitor.outputs.handoff }}
+    timeout-minutes: 265
+    permissions:
+      contents: read
+      checks: read
+    steps:
+      - uses: actions/checkout@v6
+        if: needs.jenkins_monitor.result == 'success' && needs.jenkins_monitor.outputs.handoff != 'verified'
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          sparse-checkout: scripts/jenkins
+      - name: Follow Jenkins checks and publish the summary
+        if: needs.jenkins_monitor.result == 'success' && needs.jenkins_monitor.outputs.handoff != 'verified'
+        env: *jenkins_check_env
+        run: python3 scripts/jenkins/github/github_gate.py
+      - name: Verify selected CI jobs
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+          PUBLISH: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main') }}
+        shell: python3 {0}
+        run: |
+          import json, os
+          jobs = json.loads(os.environ["RESULTS"])
+          if jobs["plan_ci"]["result"] != "success":
+              raise SystemExit(1)
+          plan = jobs["plan_ci"]["outputs"]
+          if plan.get("mirror"):
+              # Plan CI followed this push through its successful conclusion.
+              skipped = all(job["result"] == "skipped" for name, job in jobs.items() if name != "plan_ci")
+              raise SystemExit(0 if plan["should_run"] == "false" and skipped else 1)
+          images = json.loads(plan["images"])
+          publish = os.environ["PUBLISH"] == "true"
+          enabled = bool(json.loads(plan["jenkins_checks"]))
+          native_tests = any(plan[p + "_required"] == "true" for p in ("workspace", "arceos", "starry", "axvisor"))
+          required = {"plan_ci": True, "ci_configuration": True,
+                      "jenkins_preflight": enabled and native_tests,
+                      "jenkins_checks": enabled, "jenkins_monitor": enabled}
+          for image in ("base", "starry", "axvisor-lvz", "formal-verification"):
+              missing = bool(images["starry"]) if image == "starry" else image in images["missing"]
+              key = image.replace("-", "_")
+              required["prepare_" + key] = missing and not publish
+              required["publish_" + key] = missing and publish
+
+          phases = ("static", "workspace", "arceos", "starry", "axvisor")
+          valid = True
+          for phase in phases:
+              native = plan[phase + "_required"]
+              valid &= native in ("true", "false")
+              required[phase + "_checks"] = native == "true"
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              for name, active in required.items():
+                  expected = "success" if active else "skipped"
+                  result = jobs[name]["result"]
+                  if result != expected:
+                      print(f"::error::{name} expected {expected}, got {result}")
+                      valid = False
+                  if active or result != expected:
+                      print(f"- {name} · {result}", file=summary)
+          raise SystemExit(0 if valid else 1)

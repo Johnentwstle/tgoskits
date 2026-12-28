@@ -79,6 +79,14 @@ def lookup(name, parent):
 def matrix_images(rows, changed_paths):
     # Build a directly edited image even if no check consumes it (e.g. Verus).
     changed = set(changed_paths)
+    # Changes to the base or shared build machinery can affect every derived image.
+    shared = {"tools/ci/ci_images.py", ".github/workflows/container-prepare.yml",
+              ".github/workflows/container-publish.yml", *IMAGES["base"][1]}
+    if not changed.isdisjoint(shared) or any(
+        str(path).startswith((".github/actions/load-container/", ".github/actions/publish-container/"))
+        for path in changed
+    ):
+        return sorted(IMAGES)
     selected = {row["container_image"] for row in rows if row["container_image"]}
     selected.update(name for name, (_, files) in IMAGES.items()
                     if not changed.isdisjoint(files))

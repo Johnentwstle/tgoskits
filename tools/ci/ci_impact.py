@@ -35,6 +35,7 @@ FULL_PREFIXES = (
     Path(".cargo"),
     Path(".github/ci"),
     Path(".github/workflows"),
+    Path("scripts/jenkins"),
     Path("tools/axbuild"),
     Path("tools/ci"),
     Path("tools/xtask"),
