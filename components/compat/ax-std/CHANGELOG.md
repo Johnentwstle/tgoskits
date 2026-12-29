@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0](https://github.com/rcore-os/tgoskits/compare/ax-std-v0.7.5...ax-std-v0.8.0) - 2026-12-29
+
+### Other
+
+- *(repo)* let platforms assemble kernel and application libraries ([#3633](https://github.com/rcore-os/tgoskits/pull/3633))
+
 ## [0.7.5](https://github.com/rcore-os/tgoskits/compare/ax-std-v0.7.4...ax-std-v0.7.5) - 2026-09-22
 
 ### Other

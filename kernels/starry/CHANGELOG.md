@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0](https://github.com/rcore-os/tgoskits/compare/starry-v0.12.1...starry-v0.13.0) - 2026-12-29
+
+### Added
+
+- *(starry-kernel)* bind vCPU execution to revocable user memory ([#3668](https://github.com/rcore-os/tgoskits/pull/3668))
+
+### Fixed
+
+- *(starry-kernel)* resolve proc network files in the target namespace ([#3695](https://github.com/rcore-os/tgoskits/pull/3695))
+
+### Other
+
+- *(starry-kernel)* declare cgroup2 control files once ([#3675](https://github.com/rcore-os/tgoskits/pull/3675))
+- *(repo)* let platforms assemble kernel and application libraries ([#3633](https://github.com/rcore-os/tgoskits/pull/3633))
+
 ## [0.12.1](https://github.com/rcore-os/tgoskits/compare/starry-kernel-v0.12.0...starry-kernel-v0.12.1) - 2026-09-22
 
 ### Added

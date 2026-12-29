@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0](https://github.com/rcore-os/tgoskits/compare/axbuild-v0.9.1...axbuild-v0.10.0) - 2026-12-29
+
+### Added
+
+- *(repo)* add staged offline review benchmarks and progressive review guidance ([#3693](https://github.com/rcore-os/tgoskits/pull/3693))
+
+### Other
+
+- *(repo)* let platforms assemble kernel and application libraries ([#3633](https://github.com/rcore-os/tgoskits/pull/3633))
+
 ### Changed
 
 - 按CLI、共用执行、测试机制、应用、性能分析及工具职责组织模块，保留原公开入口和命令语义。

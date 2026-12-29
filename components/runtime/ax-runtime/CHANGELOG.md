@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0](https://github.com/rcore-os/tgoskits/compare/ax-runtime-v0.13.5...ax-runtime-v0.14.0) - 2026-12-29
+
+### Added
+
+- *(starry-kernel)* bind vCPU execution to revocable user memory ([#3668](https://github.com/rcore-os/tgoskits/pull/3668))
+
+### Other
+
+- *(repo)* let platforms assemble kernel and application libraries ([#3633](https://github.com/rcore-os/tgoskits/pull/3633))
+
 ### Fixed
 
 - 锁依赖致命诊断使用不可阻塞控制台，IRQ窗口指标仅记录真实硬件开中断状态。
